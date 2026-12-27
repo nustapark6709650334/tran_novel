@@ -32,10 +32,10 @@ import {
   validateBackupPayload,
   importFullVaultBackup,
   estimateStorageUsage,
-} from "./store.js?v=16";
-import { esc, downloadTextFile } from "./utils.js?v=16";
-import { renderBookshelfView } from "./views/bookshelf.js?v=16";
-import { renderTranslateView, closeTranslateFloatingUI } from "./views/translate.js?v=16";
+} from "./store.js?v=21";
+import { esc, downloadTextFile } from "./utils.js?v=21";
+import { renderBookshelfView } from "./views/bookshelf.js?v=21";
+import { renderTranslateView, closeTranslateFloatingUI } from "./views/translate.js?v=21";
 
 const appShell = document.getElementById("appShell");
 const mainContent = document.getElementById("mainContent");
@@ -486,6 +486,7 @@ function renderShell(state, meta = { reason: "state" }) {
     state.aiBusy,
     state.translateJob,
     state.retranslatingPara,
+    state.batchParaJob,
     state.storageBackend,
     state.backendOnline,
     state.trash,

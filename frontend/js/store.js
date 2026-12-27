@@ -1,26 +1,27 @@
-import { buildEntityMatcher, replaceEntitiesSinglePass, resolveTraitFormula } from "./utils.js?v=16";
-import { buildLongDemoChapter } from "./demo_long.js?v=16";
+import { buildEntityMatcher, replaceEntitiesSinglePass, resolveTraitFormula, computeTraitDelta, parseTraitTokens, formatTraitTokens } from "./utils.js?v=21";
+import { buildLongDemoChapter } from "./demo_long.js?v=21";
 import {
   isIndexedDBAvailable,
   loadStateFromDB,
   saveDeltaToDB,
   replaceAllInDB,
   estimateStorageUsage,
-} from "./storage_db.js?v=16";
+} from "./storage_db.js?v=21";
 
 export { estimateStorageUsage };
 
 const STORAGE_KEY = "ai_novel_translator_state_v1";
 const GEMINI_KEY_MIRROR = "ai_novel_translator_gemini_v1";
 const TRASH_RETENTION_MS = 60 * 24 * 60 * 60 * 1000; // 60 days (~2 months)
-const TRAIT_CATALOG_VERSION = 3;
+const TRAIT_CATALOG_VERSION = 4;
+const MAX_TAG_COMMITS_PER_GROUP = 200;
 export const BACKUP_SCHEMA_VERSION = 2;
 
 export const DEFAULT_RELATION_PRESETS = [
-  { id: "rel_sister_bro", label: "น้อง → พี่ชาย", self: "", addr: "bro → พี่ชาย", particle: "", gender: "ไม่ระบุ", style: "", isCustom: false },
+  { id: "rel_sister_bro", label: "น้อง → พี่ชาย", self: "", addr: "พี่ชาย", particle: "", gender: "ไม่ระบุ", style: "", isCustom: false },
   { id: "rel_bro_sis", label: "พี่ → น้อง", self: "พี่", addr: "ชื่อ", particle: "", gender: "ไม่ระบุ", style: "", isCustom: false },
   { id: "rel_friend", label: "เพื่อน → เพื่อน", self: "", addr: "", particle: "", gender: "ไม่ระบุ", style: "", isCustom: false },
-  { id: "rel_junior_senior", label: "รุ่นน้อง → รุ่นพี่", self: "", addr: "-senpai → พี่", particle: "", gender: "ไม่ระบุ", style: "+สุภาพ", isCustom: false },
+  { id: "rel_junior_senior", label: "รุ่นน้อง → รุ่นพี่", self: "", addr: "พี่", particle: "", gender: "ไม่ระบุ", style: "+สุภาพ", isCustom: false },
   { id: "rel_sub_boss", label: "ลูกน้อง → เจ้านาย", self: "", addr: "ท่าน / หัวหน้า", particle: "", gender: "ไม่ระบุ", style: "+สุภาพ +ทางการ", isCustom: false },
   { id: "rel_lover", label: "คู่รัก", self: "", addr: "เธอ / ที่รัก", particle: "", gender: "ไม่ระบุ", style: "+อ่อนโยน", isCustom: false },
   { id: "rel_enemy", label: "ศัตรู / กดดัน", self: "", addr: "", particle: "ไม่ใส่", gender: "ไม่ระบุ", style: "+ระวังตัว -อ่อนโยน", isCustom: false },
@@ -63,6 +64,7 @@ const DEFAULT_STATE = {
   aiBusy: false,
   translateJob: null,
   retranslatingPara: null,
+  batchParaJob: null,
   backendOnline: false,
   storageBackend: "localStorage", // "indexeddb" | "localStorage"
   saveStatus: "saved", // "saving" | "saved" | "error"
@@ -90,6 +92,87 @@ const DEFAULT_STATE = {
     ],
     traitCatalogVersion: TRAIT_CATALOG_VERSION,
     relationTimelinesByGroup: {},
+    tagCommitsByGroup: {
+      grp_en_demo: [
+        {
+          id: "tc_seed_elina_ms",
+          groupId: "grp_en_demo",
+          action: "milestone",
+          timestamp: Date.now() - 1000 * 60 * 12,
+          source: "Elina",
+          target: "เอลิน่า",
+          categoryId: "char",
+          scope: "group",
+          summary: "บันทึกจุดเปลี่ยนตั้งแต่ ch_long (พัฒนา)",
+          diffs: [{ field: "จุดเปลี่ยน", text: "+เด็ดเดี่ยว -ขี้อาย · +อ่านแผนที่นำทางเอง" }],
+          traitDelta: "+เด็ดเดี่ยว -ขี้อาย",
+          skillDelta: "+อ่านแผนที่นำทางเอง",
+          refItemId: "ch_long",
+          refParaIdx: 0,
+          refQuote: "เดินทางไกลผ่านป่าสนกระซิบจนถึงผาชมดาวด้วยตัวเอง",
+          beforeSnapshot: {
+            source: "Elina",
+            target: "เอลิน่า",
+            categoryId: "char",
+            scope: "group",
+            note: "น้องสาวอาร์เธอร์ ร่าเริงและไว้ใจพี่ชาย",
+            aliases: "",
+            caseSensitive: false,
+            gender: "หญิง",
+            defaultSelfPronoun: "หนู",
+            defaultParticle: "คะ / ค่ะ",
+            defaultStyle: "+ขี้อาย +ใจอ่อน +อ่อนโยน -พูดหยาบ",
+            preferences: "+อบอุ่น +พึ่งพาได้ -กดดัน",
+            milestones: [],
+          },
+          afterSnapshot: null,
+        },
+        {
+          id: "tc_seed_arthur",
+          groupId: "grp_en_demo",
+          action: "create",
+          timestamp: Date.now() - 1000 * 60 * 40,
+          source: "Arthur",
+          target: "อาร์เธอร์",
+          categoryId: "char",
+          scope: "group",
+          summary: "สร้าง Tag ตัวละครเริ่มต้น (ใช้ทั้งเรื่อง)",
+          diffs: [
+            { field: "คำแปล", text: "Arthur → อาร์เธอร์" },
+            { field: "ขอบเขต", text: "🌐 ทั้งกลุ่ม" },
+          ],
+          traitDelta: "+สุขุม +อบอุ่น +พึ่งพาได้ -พูดหยาบ",
+          skillDelta: "",
+          refItemId: "ch_001",
+          refParaIdx: 0,
+          refQuote: "Arthur",
+          beforeSnapshot: null,
+          afterSnapshot: null,
+        },
+        {
+          id: "tc_seed_eldora",
+          groupId: "grp_en_demo",
+          action: "create",
+          timestamp: Date.now() - 1000 * 60 * 45,
+          source: "Eldora",
+          target: "เอลโดร่า",
+          categoryId: "place",
+          scope: "group",
+          summary: "สร้าง Tag สถานที่เริ่มต้น (ใช้ทั้งเรื่อง)",
+          diffs: [
+            { field: "คำแปล", text: "Eldora → เอลโดร่า" },
+            { field: "บริบท", text: "เมืองหลวงท่าเรือ ขุนนางเยอะ ใช้ภาษาบรรยายสุภาพหรูหรา" },
+          ],
+          traitDelta: "",
+          skillDelta: "",
+          refItemId: "ch_001",
+          refParaIdx: 0,
+          refQuote: "Eldora",
+          beforeSnapshot: null,
+          afterSnapshot: null,
+        },
+      ],
+    },
     relationPresets: structuredClone(DEFAULT_RELATION_PRESETS),
     speechStylePresets: structuredClone(DEFAULT_SPEECH_STYLE_PRESETS),
     byItem: {
@@ -131,8 +214,8 @@ const DEFAULT_STATE = {
             ],
           },
           { id: "e_4", source: "Whispering Pinewood", target: "ป่าสนกระซิบ", categoryId: "place", note: "ป่านอกประตูเหนือ บรรยากาศลึกลับเงียบสงัด", scope: "group" },
-          { id: "e_5", source: "Wooden Staff", target: "คทาไม้เก่า", categoryId: "skill", note: "อาวุธเริ่มต้น" },
-          { id: "e_6", source: "Brass Compass", target: "เข็มทิศทองเหลือง", categoryId: "skill", note: "ของดูต่างหน้าปู่" },
+          { id: "e_5", source: "Wooden Staff", target: "คทาไม้เก่า", categoryId: "skill", note: "อาวุธเริ่มต้น", scope: "group" },
+          { id: "e_6", source: "Brass Compass", target: "เข็มทิศทองเหลือง", categoryId: "skill", note: "ของดูต่างหน้าปู่", scope: "group" },
         ],
         dialogues: [
           {
@@ -144,7 +227,7 @@ const DEFAULT_STATE = {
             relation: "น้อง → พี่ชาย",
             speechStyle: "+ขี้อ้อน +อ่อนโยน -ทางการ",
             selfPronoun: "หนู",
-            addressTerm: "bro → พี่ชาย",
+            addressTerm: "พี่ชาย",
             particle: "คะ / ค่ะ",
           },
           {
@@ -174,8 +257,8 @@ const DEFAULT_STATE = {
         entities: [
           { id: "ej_1", source: "ミナ", target: "มินะ", categoryId: "char", gender: "หญิง", defaultSelfPronoun: "หนู", defaultParticle: "คะ / ค่ะ", defaultStyle: "+ขี้อาย +สุภาพ -พูดหยาบ", preferences: "+อบอุ่น +อ่อนโยน -เย็นชา", note: "รุ่นน้องที่แอบปลื้มอากิระ", scope: "group", milestones: [] },
           { id: "ej_2", source: "アキラ先輩", target: "พี่อากิระ", categoryId: "char", gender: "ชาย", defaultSelfPronoun: "พี่", defaultParticle: "ไม่ใส่", defaultStyle: "+สุขุม +อบอุ่น +พึ่งพาได้", preferences: "+สุภาพ +ร่าเริง -กดดัน", note: "รุ่นพี่ -senpai → พี่", scope: "group", milestones: [] },
-          { id: "ej_3", source: "ドキドキ", target: "ตึกตัก", categoryId: "sfx", note: "เสียงหัวใจเต้นรัว" },
-          { id: "ej_4", source: "ギュッと", target: "แน่น", categoryId: "sfx", note: "กิริยาบีบ/กุมมือแน่น" },
+          { id: "ej_3", source: "ドキドキ", target: "ตึกตัก", categoryId: "sfx", note: "เสียงหัวใจเต้นรัว", scope: "group" },
+          { id: "ej_4", source: "ギュッと", target: "แน่น", categoryId: "sfx", note: "กิริยาบีบ/กุมมือแน่น", scope: "group" },
         ],
         dialogues: [
           {
@@ -435,6 +518,56 @@ function hydrateStateFromRaw(parsed, { preserveGemini = null, preserveBackend = 
     hydratedRelations = savedRelations.length ? savedRelations : structuredClone(DEFAULT_RELATION_PRESETS);
   }
 
+  // Clean legacy default relation notation & demo entity scope/defaults when migrating < v4
+  const hydratedTagCommits =
+    parsed.translateState?.tagCommitsByGroup && typeof parsed.translateState.tagCommitsByGroup === "object"
+      ? structuredClone(parsed.translateState.tagCommitsByGroup)
+      : {};
+  if (prevTraitVersion < 4) {
+    hydratedRelations = hydratedRelations.map((p) => {
+      if (!p || p.isCustom) return p;
+      if (p.id === "rel_sister_bro" && p.addr === "bro → พี่ชาย") return { ...p, addr: "พี่ชาย" };
+      if (p.id === "rel_junior_senior" && p.addr === "-senpai → พี่") return { ...p, addr: "พี่" };
+      return p;
+    });
+    const demoEntityIds = new Set(["e_1", "e_2", "e_3", "e_4", "e_5", "e_6", "el_1", "el_2", "el_3", "el_4", "el_5", "el_6", "ej_1", "ej_2", "ej_3", "ej_4"]);
+    const demoDlgIds = new Set(["d_1", "dl_1", "dl_3"]);
+    for (const entry of Object.values(mergedTranslateByItem)) {
+      if (!entry || typeof entry !== "object") continue;
+      if (Array.isArray(entry.dialogues)) {
+        entry.dialogues = entry.dialogues.map((d) => {
+          if (d && demoDlgIds.has(d.id) && d.addressTerm === "bro → พี่ชาย") {
+            return { ...d, addressTerm: "พี่ชาย" };
+          }
+          return d;
+        });
+      }
+      if (Array.isArray(entry.entities)) {
+        entry.entities = entry.entities.map((e) => {
+          if (!e || !demoEntityIds.has(e.id)) return e;
+          const next = { ...e, scope: "group" };
+          if ((e.id === "e_2" || e.id === "el_2") && (!next.gender || next.gender === "ไม่ระบุ")) {
+            next.gender = "ชาย";
+          }
+          if ((e.id === "e_2" || e.id === "el_2") && !next.defaultStyle) {
+            next.defaultStyle = "+สุขุม +อบอุ่น +พึ่งพาได้ -พูดหยาบ";
+          }
+          if ((e.id === "e_3" || e.id === "el_3") && (!next.gender || next.gender === "ไม่ระบุ")) {
+            next.gender = "หญิง";
+          }
+          if ((e.id === "e_3" || e.id === "el_3") && !next.defaultStyle) {
+            next.defaultStyle = "+ขี้อาย +ใจอ่อน +อ่อนโยน -พูดหยาบ";
+          }
+          return next;
+        });
+      }
+    }
+    const hasDemoGroup = (mergedModes.translate?.groups || []).some((g) => g.id === "grp_en_demo");
+    if (hasDemoGroup && (!Array.isArray(hydratedTagCommits.grp_en_demo) || hydratedTagCommits.grp_en_demo.length === 0)) {
+      hydratedTagCommits.grp_en_demo = structuredClone(base.translateState.tagCommitsByGroup.grp_en_demo || []);
+    }
+  }
+
   const hydrated = {
     ...base,
     ...parsed,
@@ -444,6 +577,7 @@ function hydrateStateFromRaw(parsed, { preserveGemini = null, preserveBackend = 
     aiBusy: false,
     translateJob: null,
     retranslatingPara: null,
+    batchParaJob: null,
     backendOnline: preserveBackend ? Boolean(state?.backendOnline) : false,
     storageBackend,
     translateState: {
@@ -455,6 +589,7 @@ function hydrateStateFromRaw(parsed, { preserveGemini = null, preserveBackend = 
         typeof parsed.translateState.relationTimelinesByGroup === "object"
           ? parsed.translateState.relationTimelinesByGroup
           : {},
+      tagCommitsByGroup: hydratedTagCommits,
       stepByItem: mergedStepByItem,
       tagCategories:
         Array.isArray(parsed.translateState?.tagCategories) && parsed.translateState.tagCategories.length
@@ -486,7 +621,16 @@ function loadInitialState() {
 }
 
 function extractPersistParts(s) {
-  const byItem = s.translateState?.byItem || {};
+  const rawByItem = s.translateState?.byItem || {};
+  const byItem = {};
+  for (const [k, ch] of Object.entries(rawByItem)) {
+    if (!ch || typeof ch !== "object") continue;
+    const hist = Array.isArray(ch.history) ? ch.history : [];
+    const needsTrim = hist.length > 5 || (Array.isArray(ch.redoStack) && ch.redoStack.length > 0);
+    byItem[k] = needsTrim
+      ? { ...ch, history: hist.slice(-5), redoStack: [] }
+      : ch;
+  }
   const trashList = Array.isArray(s.trash) ? s.trash : [];
   const metaSnapshot = {
     ...s,
@@ -502,6 +646,7 @@ function extractPersistParts(s) {
   delete metaSnapshot.aiBusy;
   delete metaSnapshot.translateJob;
   delete metaSnapshot.retranslatingPara;
+  delete metaSnapshot.batchParaJob;
   delete metaSnapshot.sidebarSearch;
   delete metaSnapshot.storageBackend;
   return { metaSnapshot, byItem, trashList };
@@ -991,8 +1136,9 @@ export function setActiveGroupItem(groupId, itemId) {
         ? {
             activeParaIdx: 0,
             autoCheckLog: "",
-            showTagStudio: false,
-            showDialogueStudio: false,
+            ...(data.activeGroupId !== groupId
+              ? { showTagStudio: false, showDialogueStudio: false }
+              : {}),
           }
         : {}),
     },
@@ -1419,30 +1565,70 @@ export function restoreFromTrash(trashId, resolution = "default") {
         resolvedCatId = nextCats[0]?.id || "char";
       }
     }
-    const cur = getTranslateItemData(state, entry.itemId);
-    const list = [...(cur.entities || [])];
+    const isGroupScope = entry.payload?.scope === "group";
+    const ownerGroup = isGroupScope
+      ? (state.modes?.translate?.groups || []).find((g) => g.id === entry.groupId) || findGroupForItem(state, entry.itemId)
+      : null;
+    const targetIds = isGroupScope && ownerGroup?.items?.length ? ownerGroup.items.map((i) => i.id) : [entry.itemId];
+    const nextByItem = { ...state.translateState.byItem };
     const srcLower = (entry.payload?.source || "").trim().toLowerCase();
-    const idx = list.findIndex((e) => (e.source || "").trim().toLowerCase() === srcLower);
-    if (idx >= 0 && resolution === "replace") {
-      list[idx] = { ...structuredClone(entry.payload), categoryId: resolvedCatId };
-    } else if (idx >= 0 && resolution === "merge") {
-      list[idx] = {
-        ...list[idx],
-        aliases: mergeUniqueAliases(list[idx].aliases, entry.payload.aliases),
-        note: mergeNotes(list[idx].note, entry.payload.note),
-      };
-    } else {
-      list.push({ ...structuredClone(entry.payload), categoryId: resolvedCatId });
+    for (const tid of targetIds) {
+      const cur = getTranslateItemData(state, tid);
+      const list = [...(cur.entities || [])];
+      const idx = list.findIndex((e) => (e.source || "").trim().toLowerCase() === srcLower);
+      if (idx >= 0 && resolution === "replace") {
+        list[idx] = { ...structuredClone(entry.payload), categoryId: resolvedCatId, id: list[idx].id };
+      } else if (idx >= 0 && resolution === "merge") {
+        list[idx] = {
+          ...list[idx],
+          aliases: mergeUniqueAliases(list[idx].aliases, entry.payload.aliases),
+          note: mergeNotes(list[idx].note, entry.payload.note),
+        };
+      } else if (idx < 0) {
+        list.push({
+          ...structuredClone(entry.payload),
+          categoryId: resolvedCatId,
+          id: tid === entry.itemId ? entry.payload.id : `ent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        });
+      }
+      nextByItem[tid] = { ...cur, entities: list };
     }
+    const restoreGroupId = ownerGroup?.id || findGroupForItem(state, entry.itemId)?.id || "";
+    const restoreItemData = getTranslateItemData(state, entry.itemId);
+    const nextTagCommitsByGroup = appendCommitsToMap(
+      state.translateState?.tagCommitsByGroup,
+      restoreGroupId,
+      restoreGroupId
+        ? [
+            {
+              id: `tc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+              groupId: restoreGroupId,
+              action: "restore",
+              timestamp: Date.now(),
+              source: entry.payload.source,
+              target: entry.payload.target,
+              categoryId: resolvedCatId,
+              scope: entry.payload.scope === "chapter" ? "chapter" : "group",
+              summary: `กู้คืน Tag จากถังขยะ${isGroupScope ? " (ทั้งกลุ่ม)" : ""}`,
+              diffs: [{ field: "คำแปล", text: `${entry.payload.source} → ${entry.payload.target}` }],
+              traitDelta: "",
+              skillDelta: "",
+              refItemId: entry.itemId,
+              refParaIdx: findParaIdxForEntity(restoreItemData.sourceText, entry.payload.source, entry.payload.aliases, null),
+              refQuote: entry.payload.source,
+              beforeSnapshot: null,
+              afterSnapshot: buildEntitySnapshot({ ...entry.payload, categoryId: resolvedCatId }),
+            },
+          ]
+        : []
+    );
     setState({
       trash: remainingTrash,
       translateState: {
         ...state.translateState,
         tagCategories: nextCats,
-        byItem: {
-          ...state.translateState.byItem,
-          [entry.itemId]: { ...cur, entities: list },
-        },
+        tagCommitsByGroup: nextTagCommitsByGroup,
+        byItem: nextByItem,
       },
     });
     return;
@@ -1570,27 +1756,44 @@ export function restoreFromTrash(trashId, resolution = "default") {
   });
 }
 
+function collectValidGroupIds(modes, trash) {
+  const valid = new Set();
+  for (const g of modes?.translate?.groups || []) {
+    if (g?.id) valid.add(g.id);
+  }
+  for (const entry of trash || []) {
+    if (entry.kind === "group" && entry.payload?.id) valid.add(entry.payload.id);
+  }
+  return valid;
+}
+
 export function deleteFromTrashPermanently(trashId) {
   const nextTrash = purgeExpiredList(state.trash).filter((t) => t.trashId !== trashId);
   const validTranslateIds = collectReferencedIds(state.modes, nextTrash);
+  const validGroupIds = collectValidGroupIds(state.modes, nextTrash);
   setState({
     trash: nextTrash,
     translateState: {
       ...state.translateState,
       byItem: pruneOrphanDict(state.translateState.byItem, validTranslateIds),
       stepByItem: pruneOrphanDict(state.translateState.stepByItem, validTranslateIds),
+      relationTimelinesByGroup: pruneOrphanDict(state.translateState.relationTimelinesByGroup, validGroupIds),
+      tagCommitsByGroup: pruneOrphanDict(state.translateState.tagCommitsByGroup, validGroupIds),
     },
   });
 }
 
 export function emptyTrash() {
   const validTranslateIds = collectReferencedIds(state.modes, []);
+  const validGroupIds = collectValidGroupIds(state.modes, []);
   setState({
     trash: [],
     translateState: {
       ...state.translateState,
       byItem: pruneOrphanDict(state.translateState.byItem, validTranslateIds),
       stepByItem: pruneOrphanDict(state.translateState.stepByItem, validTranslateIds),
+      relationTimelinesByGroup: pruneOrphanDict(state.translateState.relationTimelinesByGroup, validGroupIds),
+      tagCommitsByGroup: pruneOrphanDict(state.translateState.tagCommitsByGroup, validGroupIds),
     },
   });
 }
@@ -1637,7 +1840,7 @@ export function getTranslateItemData(s = state, itemId) {
   };
 }
 
-export function updateTranslateUI(patch) {
+export function updateTranslateUI(patch, { silent = false } = {}) {
   const nextTs = {
     ...state.translateState,
     ...patch,
@@ -1650,7 +1853,11 @@ export function updateTranslateUI(patch) {
       nextTs.stepByItem = { ...(state.translateState.stepByItem || {}), [activeItemId]: clamped };
     }
   }
-  setState({ translateState: nextTs });
+  if (silent) {
+    setState({ translateState: nextTs }, { persist: false, notifyListeners: false });
+  } else {
+    setState({ translateState: nextTs });
+  }
 }
 
 export function setSingleLayer(nextLayer, paraIdx) {
@@ -1745,6 +1952,46 @@ export function applyFinalParagraph(itemId, paraIdx, newParaText) {
       finalText: nextFull,
     };
   });
+}
+
+export function applyFinalParagraphsBatch(itemId, updates, { updateRaw = false } = {}) {
+  const valid = (Array.isArray(updates) ? updates : [])
+    .filter((u) => u && Number.isInteger(Number(u.paraIdx)) && Number(u.paraIdx) >= 0)
+    .map((u) => ({ paraIdx: Number(u.paraIdx), text: String(u.text ?? "").trim() }));
+  if (valid.length === 0) return 0;
+
+  let appliedCount = 0;
+  patchTranslateItem(itemId, (d) => {
+    const srcCount = splitParagraphs(d.sourceText).length;
+    const maxIdx = Math.max(...valid.map((u) => u.paraIdx));
+    const baseFinal = splitParagraphs(d.finalText || d.aiRawText || "");
+    const baseRaw = updateRaw ? splitParagraphs(d.aiRawText || d.finalText || "") : null;
+    const targetLen = Math.max(baseFinal.length, baseRaw ? baseRaw.length : 0, maxIdx + 1, srcCount);
+    while (baseFinal.length < targetLen) baseFinal.push("(ยังไม่แปล)");
+    if (baseRaw) {
+      while (baseRaw.length < targetLen) baseRaw.push("(ยังไม่แปล)");
+    }
+    const prevFull = splitParagraphs(d.finalText || d.aiRawText || "").join("\n\n");
+    for (const u of valid) {
+      const cleaned = u.text || (targetLen > 1 ? "—" : "");
+      baseFinal[u.paraIdx] = cleaned;
+      if (baseRaw) baseRaw[u.paraIdx] = cleaned;
+      appliedCount += 1;
+    }
+    const nextFinal = baseFinal.filter(Boolean).join("\n\n");
+    const nextRaw = baseRaw ? baseRaw.filter(Boolean).join("\n\n") : d.aiRawText;
+    if (prevFull === nextFinal && (!updateRaw || d.aiRawText === nextRaw)) {
+      return d;
+    }
+    return {
+      ...d,
+      history: prevFull && prevFull !== nextFinal ? [...(d.history || []).slice(-9), prevFull] : d.history || [],
+      redoStack: [],
+      finalText: nextFinal,
+      ...(updateRaw ? { aiRawText: nextRaw } : {}),
+    };
+  });
+  return appliedCount;
 }
 
 export function undoFinalText(itemId) {
@@ -1853,17 +2100,292 @@ export function deleteTagCategory(catId) {
   return trashEntry.trashId;
 }
 
-export function upsertEntityTag(itemId, entity) {
+function buildEntitySnapshot(ent) {
+  if (!ent) return null;
+  const isChar = ent.categoryId === "char";
+  return {
+    id: ent.id || undefined,
+    source: String(ent.source || "").trim(),
+    target: String(ent.target || "").trim(),
+    categoryId: ent.categoryId || "char",
+    scope: ent.scope === "chapter" ? "chapter" : "group",
+    note: String(ent.note || "").trim(),
+    aliases: String(ent.aliases || "").trim(),
+    caseSensitive: Boolean(ent.caseSensitive),
+    gender: isChar ? String(ent.gender || "ไม่ระบุ").trim() : "",
+    defaultSelfPronoun: isChar ? String(ent.defaultSelfPronoun || "").trim() : "",
+    defaultParticle: isChar ? String(ent.defaultParticle || "").trim() : "",
+    defaultStyle: isChar ? String(ent.defaultStyle || "").trim() : "",
+    preferences: isChar ? String(ent.preferences || "").trim() : "",
+    milestones: isChar && Array.isArray(ent.milestones) ? structuredClone(ent.milestones) : [],
+  };
+}
+
+function findParaIdxForEntity(sourceText, source, aliases = "", fallbackParaIdx = null) {
+  const paras = splitParagraphs(sourceText);
+  if (paras.length > 0) {
+    const needles = [
+      String(source || "").trim(),
+      ...String(aliases || "")
+        .split(",")
+        .map((a) => a.trim())
+        .filter(Boolean),
+    ]
+      .filter(Boolean)
+      .map((s) => s.toLowerCase());
+    if (needles.length > 0) {
+      for (let i = 0; i < paras.length; i++) {
+        const pLow = paras[i].toLowerCase();
+        if (needles.some((n) => pLow.includes(n))) return i;
+      }
+    }
+  }
+  return Number.isInteger(fallbackParaIdx) && fallbackParaIdx >= 0 ? fallbackParaIdx : null;
+}
+
+function appendCommitsToMap(existingMap, groupId, newCommits) {
+  const base = existingMap && typeof existingMap === "object" ? { ...existingMap } : {};
+  if (!groupId || !Array.isArray(newCommits) || newCommits.length === 0) return base;
+  const prev = Array.isArray(base[groupId]) ? base[groupId] : [];
+  base[groupId] = [...newCommits, ...prev].slice(0, MAX_TAG_COMMITS_PER_GROUP);
+  return base;
+}
+
+function computeEntityDiffs(prevEnt, nextEnt, prevResolvedStyle, nextResolvedStyle, cats = []) {
+  const catLabel = (cid) => {
+    const c = cats.find((x) => x.id === cid);
+    return c ? `${c.emoji} ${c.label}` : cid || "-";
+  };
+  const scopeLabel = (sc) => (sc === "chapter" ? "📄 เฉพาะตอนนี้" : "🌐 ทั้งกลุ่ม");
+  const diffs = [];
+  const clean = (v) => String(v || "").trim();
+
+  if (clean(prevEnt.source) !== clean(nextEnt.source)) {
+    diffs.push({ field: "คำต้นฉบับ", text: `${clean(prevEnt.source) || "-"} → ${clean(nextEnt.source) || "-"}` });
+  }
+  if (clean(prevEnt.target) !== clean(nextEnt.target)) {
+    diffs.push({ field: "คำแปล", text: `${clean(prevEnt.target) || "-"} → ${clean(nextEnt.target) || "-"}` });
+  }
+  if (prevEnt.categoryId !== nextEnt.categoryId) {
+    diffs.push({ field: "หมวด", text: `${catLabel(prevEnt.categoryId)} → ${catLabel(nextEnt.categoryId)}` });
+  }
+  const prevScope = prevEnt.scope === "chapter" ? "chapter" : "group";
+  const nextScope = nextEnt.scope === "chapter" ? "chapter" : "group";
+  if (prevScope !== nextScope) {
+    diffs.push({ field: "ขอบเขต", text: `${scopeLabel(prevScope)} → ${scopeLabel(nextScope)}` });
+  }
+  if (clean(prevEnt.note) !== clean(nextEnt.note)) {
+    diffs.push({ field: "บริบท", text: `${clean(prevEnt.note) || "(ว่าง)"} → ${clean(nextEnt.note) || "(ว่าง)"}` });
+  }
+  if (clean(prevEnt.aliases) !== clean(nextEnt.aliases)) {
+    diffs.push({ field: "Aliases", text: `${clean(prevEnt.aliases) || "(ว่าง)"} → ${clean(nextEnt.aliases) || "(ว่าง)"}` });
+  }
+  if (Boolean(prevEnt.caseSensitive) !== Boolean(nextEnt.caseSensitive)) {
+    diffs.push({ field: "Aa", text: nextEnt.caseSensitive ? "เปิด Case-sensitive" : "ปิด Case-sensitive" });
+  }
+  if (prevEnt.categoryId === "char" || nextEnt.categoryId === "char") {
+    const pg = clean(prevEnt.gender) || "ไม่ระบุ";
+    const ng = clean(nextEnt.gender) || "ไม่ระบุ";
+    if (pg !== ng) diffs.push({ field: "เพศ", text: `${pg} → ${ng}` });
+    if (clean(prevEnt.defaultSelfPronoun) !== clean(nextEnt.defaultSelfPronoun)) {
+      diffs.push({ field: "แทนตัวประจำ", text: `${clean(prevEnt.defaultSelfPronoun) || "อัตโนมัติ"} → ${clean(nextEnt.defaultSelfPronoun) || "อัตโนมัติ"}` });
+    }
+    if (clean(prevEnt.defaultParticle) !== clean(nextEnt.defaultParticle)) {
+      diffs.push({ field: "หางเสียงประจำ", text: `${clean(prevEnt.defaultParticle) || "อัตโนมัติ"} → ${clean(nextEnt.defaultParticle) || "อัตโนมัติ"}` });
+    }
+    const styleDiff = computeTraitDelta(prevResolvedStyle || "", nextResolvedStyle || "");
+    if (!styleDiff.isSame) {
+      diffs.push({ field: "แก่นนิสัย", text: styleDiff.deltaFormatted || "ปรับปรุง" });
+    }
+    const prefDiff = computeTraitDelta(prevEnt.preferences || "", nextEnt.preferences || "");
+    if (!prefDiff.isSame) {
+      diffs.push({ field: "รสนิยม", text: prefDiff.deltaFormatted || "ปรับปรุง" });
+    }
+  }
+  return diffs;
+}
+
+export function getTagCommitsForGroup(s = state, itemId, { sourceFilter = "", categoryFilter = "all", search = "" } = {}) {
+  const { groupId, items } = getGroupOrderedItems(s, itemId);
+  if (!groupId) return { groupId: "", totalCount: 0, commits: [], countsBySource: new Map() };
+  const raw = Array.isArray(s.translateState?.tagCommitsByGroup?.[groupId]) ? s.translateState.tagCommitsByGroup[groupId] : [];
+  const itemMetaMap = new Map();
+  items.forEach((it, idx) => itemMetaMap.set(it.id, { idx, code: it.code || it.id, title: it.title || "" }));
+
+  const countsBySource = new Map();
+  for (const c of raw) {
+    const key = String(c.source || "").trim().toLowerCase();
+    if (key) countsBySource.set(key, (countsBySource.get(key) || 0) + 1);
+    const prevKey = String(c.beforeSnapshot?.source || "").trim().toLowerCase();
+    if (prevKey && prevKey !== key) countsBySource.set(prevKey, (countsBySource.get(prevKey) || 0) + 1);
+  }
+
+  const sfLow = String(sourceFilter || "").trim().toLowerCase();
+  const q = String(search || "").trim().toLowerCase();
+  const commits = raw
+    .filter((c) => {
+      if (categoryFilter && categoryFilter !== "all" && c.categoryId !== categoryFilter) return false;
+      if (sfLow) {
+        const curLow = String(c.source || "").trim().toLowerCase();
+        const prevLow = String(c.beforeSnapshot?.source || "").trim().toLowerCase();
+        if (curLow !== sfLow && prevLow !== sfLow) return false;
+      }
+      if (q) {
+        const hay = [
+          c.source,
+          c.target,
+          c.summary,
+          c.action,
+          c.traitDelta,
+          c.skillDelta,
+          c.refQuote,
+          ...(Array.isArray(c.diffs) ? c.diffs.map((d) => `${d.field} ${d.text}`) : []),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    })
+    .map((c) => {
+      const refMeta = itemMetaMap.get(c.refItemId);
+      return {
+        ...c,
+        refChapterCode: refMeta?.code || c.refItemId || "?",
+        chapterCode: refMeta?.code || c.refItemId || "?",
+        chapterTitle: refMeta?.title || "",
+      };
+    });
+
+  return { groupId, totalCount: raw.length, commits, countsBySource };
+}
+
+export function deleteTagCommit(itemId, commitId) {
+  const { groupId } = getGroupOrderedItems(state, itemId);
+  if (!groupId || !commitId) return;
+  const map = { ...(state.translateState?.tagCommitsByGroup || {}) };
+  map[groupId] = (map[groupId] || []).filter((c) => c.id !== commitId);
+  setState({
+    translateState: {
+      ...state.translateState,
+      tagCommitsByGroup: map,
+    },
+  });
+}
+
+export function revertTagCommit(itemId, commitId) {
+  const { groupId } = getGroupOrderedItems(state, itemId);
+  if (!groupId || !commitId) return { ok: false };
+  const list = state.translateState?.tagCommitsByGroup?.[groupId] || [];
+  const commit = list.find((c) => c.id === commitId);
+  if (!commit?.beforeSnapshot) {
+    return { ok: false, message: "⚠️ Commit นี้เป็นจุดตั้งต้น ไม่มีค่าก่อนหน้าให้ย้อนกลับ" };
+  }
+  const snap = structuredClone(commit.beforeSnapshot);
+  upsertEntityTag(itemId, snap, {
+    amendBase: true,
+    replaceMilestones: Array.isArray(snap.milestones),
+    commitAction: "revert",
+    revertFromTarget: commit.afterSnapshot?.target || commit.target || "",
+    refParaIdx: commit.refParaIdx ?? null,
+    refQuote: commit.refQuote || snap.source,
+  });
+  return { ok: true, source: snap.source, target: snap.target };
+}
+
+export function toggleEntityScope(itemId, entityId) {
+  const cur = getTranslateItemData(state, itemId);
+  const ent = (cur.entities || []).find((e) => e.id === entityId);
+  if (!ent) return null;
+  const prevScope = ent.scope === "chapter" ? "chapter" : "group";
+  const nextScope = prevScope === "group" ? "chapter" : "group";
+
+  if (nextScope === "group") {
+    upsertEntityTag(itemId, { ...ent, scope: "group" }, { amendBase: true });
+    return "group";
+  }
+
+  // Demote group -> chapter: keep on current chapter & any chapter whose source text actually contains it (as chapter scope),
+  // otherwise drop unused propagated copies so it stops auto-seeding across the whole book.
+  const group = findGroupForItem(state, itemId);
+  const groupItemIds = (group?.items || []).map((i) => i.id);
+  const srcLower = String(ent.source || "").trim().toLowerCase();
+  const nextByItem = { ...state.translateState.byItem };
+  for (const id of groupItemIds) {
+    const entry = getTranslateItemData(state, id);
+    if (id === itemId) {
+      nextByItem[id] = {
+        ...entry,
+        entities: (entry.entities || []).map((e) => (e.id === entityId ? { ...e, scope: "chapter" } : e)),
+      };
+    } else {
+      const hasMention = (entry.sourceText || "").toLowerCase().includes(srcLower);
+      nextByItem[id] = {
+        ...entry,
+        entities: hasMention
+          ? (entry.entities || []).map((e) =>
+              (e.source || "").trim().toLowerCase() === srcLower ? { ...e, scope: "chapter" } : e
+            )
+          : (entry.entities || []).filter((e) => (e.source || "").trim().toLowerCase() !== srcLower),
+      };
+    }
+  }
+  const nextTagCommitsByGroup = appendCommitsToMap(
+    state.translateState?.tagCommitsByGroup,
+    group?.id || "",
+    group?.id
+      ? [
+          {
+            id: `tc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+            groupId: group.id,
+            action: "update",
+            timestamp: Date.now(),
+            source: ent.source,
+            target: ent.target,
+            categoryId: ent.categoryId,
+            scope: "chapter",
+            summary: "เปลี่ยนขอบเขตเป็นเฉพาะตอนนี้",
+            diffs: [{ field: "ขอบเขต", text: "🌐 ทั้งกลุ่ม → 📄 เฉพาะตอนนี้" }],
+            traitDelta: "",
+            skillDelta: "",
+            refItemId: itemId,
+            refParaIdx: findParaIdxForEntity(cur.sourceText, ent.source, ent.aliases, null),
+            refQuote: ent.source,
+            beforeSnapshot: buildEntitySnapshot(ent),
+            afterSnapshot: buildEntitySnapshot({ ...ent, scope: "chapter" }),
+          },
+        ]
+      : []
+  );
+  setState({
+    translateState: {
+      ...state.translateState,
+      tagCommitsByGroup: nextTagCommitsByGroup,
+      byItem: nextByItem,
+    },
+  });
+  return "chapter";
+}
+
+export function upsertEntityTag(itemId, entity, options = {}) {
+  const {
+    amendBase = false,
+    refParaIdx = null,
+    refQuote = "",
+    replaceMilestones = false,
+    commitAction = "",
+    silentCommit = false,
+  } = options || {};
   const source = (entity.source || "").trim();
   const target = (entity.target || "").trim();
   if (!source || !target) return;
   const aliases = (entity.aliases || "").trim();
   const caseSensitive = Boolean(entity.caseSensitive);
-  const scope = entity.scope === "group" ? "group" : "chapter";
+  const scope = entity.scope === "chapter" ? "chapter" : "group";
   const categoryId = entity.categoryId || state.translateState.tagCategories[0]?.id || "char";
   const note = (entity.note || "").trim();
   const gender = categoryId === "char" ? (entity.gender || "ไม่ระบุ").trim() : "";
-  const defaultStyle = categoryId === "char" ? (entity.defaultStyle || "").trim() : "";
+  let defaultStyle = categoryId === "char" ? (entity.defaultStyle || "").trim() : "";
   const hasDefSelf = Object.prototype.hasOwnProperty.call(entity, "defaultSelfPronoun");
   const defaultSelfVal = categoryId === "char" && hasDefSelf ? (entity.defaultSelfPronoun || "").trim() : undefined;
   const hasDefPart = Object.prototype.hasOwnProperty.call(entity, "defaultParticle");
@@ -1871,10 +2393,18 @@ export function upsertEntityTag(itemId, entity) {
   const hasPrefs = Object.prototype.hasOwnProperty.call(entity, "preferences");
   const preferencesVal = categoryId === "char" && hasPrefs ? (entity.preferences || "").trim() : undefined;
   const hasMilestones = Array.isArray(entity.milestones);
-  const currentItemEnt = (getTranslateItemData(state, itemId).entities || []).find((e) =>
-    entity.id ? e.id === entity.id : e.source.toLowerCase() === source.toLowerCase()
-  );
-  const fallbackMilestones =
+  const curItemData = getTranslateItemData(state, itemId);
+  const currentItemEnt =
+    (curItemData.entities || []).find((e) =>
+      entity.id ? e.id === entity.id : e.source.toLowerCase() === source.toLowerCase()
+    ) ||
+    (categoryId === "char" && scope === "group" ? findCharacterEntity(state, itemId, source) : null);
+  const beforeSnapshot = currentItemEnt ? buildEntitySnapshot(currentItemEnt) : null;
+  const prevResolvedStyle =
+    currentItemEnt && currentItemEnt.categoryId === "char"
+      ? resolveCharacterAtChapter(state, itemId, currentItemEnt).formattedStyle
+      : "";
+  let fallbackMilestones =
     categoryId === "char"
       ? hasMilestones
         ? structuredClone(entity.milestones)
@@ -1883,6 +2413,69 @@ export function upsertEntityTag(itemId, entity) {
           : []
       : [];
 
+  // Git-style automatic character delta commit when editing effective HEAD style in later chapters
+  const groupOrderForEnt = getGroupOrderedItems(state, itemId);
+  if (
+    categoryId === "char" &&
+    currentItemEnt &&
+    !amendBase &&
+    !replaceMilestones &&
+    groupOrderForEnt.currentIndex > 0
+  ) {
+    const fullNow = resolveCharacterAtChapter(state, itemId, currentItemEnt);
+    const diffNow = computeTraitDelta(fullNow.formattedStyle, defaultStyle);
+    if (diffNow.isSame) {
+      defaultStyle = currentItemEnt.defaultStyle || "";
+      fallbackMilestones = Array.isArray(currentItemEnt.milestones)
+        ? structuredClone(currentItemEnt.milestones)
+        : [];
+    } else {
+      const priorMs = fullNow.allMilestones.filter((m) => m.isActive && m.fromItemId !== itemId);
+      let priorSeed = currentItemEnt.defaultStyle || "";
+      let priorDeltas = [];
+      for (const pm of priorMs) {
+        if (pm.afterStyle !== undefined && pm.afterStyle !== null && pm.afterStyle !== "") {
+          priorSeed = pm.afterStyle;
+          priorDeltas = [];
+        } else if (pm.traitDelta) {
+          priorDeltas.push(pm.traitDelta);
+        }
+      }
+      const prevBeforeChapter = resolveTraitFormula(priorSeed, priorDeltas);
+      const diffFromPrior = computeTraitDelta(prevBeforeChapter.formatted, defaultStyle);
+      const existingMs = Array.isArray(currentItemEnt.milestones) ? currentItemEnt.milestones : [];
+      const sameChMs = existingMs.find((m) => m.fromItemId === itemId && m.domain !== "skill");
+      const otherMs = existingMs.filter((m) => !(m.fromItemId === itemId && m.domain !== "skill"));
+      if (diffFromPrior.isSame) {
+        fallbackMilestones = sameChMs?.autoGit && !sameChMs.skillDelta ? structuredClone(otherMs) : structuredClone(existingMs);
+      } else {
+        const nextCommit = {
+          id: sameChMs?.id || `ms_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+          fromItemId: itemId,
+          direction: sameChMs?.direction || "shift",
+          domain: sameChMs?.skillDelta ? "both" : "trait",
+          traitDelta: diffFromPrior.deltaFormatted,
+          afterStyle: diffFromPrior.afterFormatted,
+          skillDelta: sameChMs?.skillDelta || "",
+          trigger: String(entity.commitTrigger || sameChMs?.trigger || "").trim(),
+          autoGit: true,
+          refItemId: itemId,
+          refParaIdx: Number.isInteger(refParaIdx)
+            ? refParaIdx
+            : Number.isInteger(sameChMs?.refParaIdx)
+              ? sameChMs.refParaIdx
+              : Number.isInteger(state.translateState?.activeParaIdx)
+                ? state.translateState.activeParaIdx
+                : null,
+          refQuote: String(refQuote || sameChMs?.refQuote || "").trim(),
+        };
+        fallbackMilestones = [...structuredClone(otherMs), nextCommit];
+      }
+      defaultStyle = currentItemEnt.defaultStyle || "";
+    }
+  }
+
+  let savedAfterEnt = null;
   const applyToList = (list, useId) => {
     const copy = [...(list || [])];
     const idx = useId
@@ -1892,13 +2485,15 @@ export function upsertEntityTag(itemId, entity) {
       const prev = copy[idx];
       const nextMilestones =
         categoryId === "char"
-          ? hasMilestones
+          ? replaceMilestones && hasMilestones
             ? structuredClone(entity.milestones)
-            : Array.isArray(prev.milestones) && prev.milestones.length > 0
-              ? prev.milestones
-              : structuredClone(fallbackMilestones)
+            : fallbackMilestones.length > 0 || (currentItemEnt && currentItemEnt.milestones !== undefined)
+              ? structuredClone(fallbackMilestones)
+              : Array.isArray(prev.milestones) && prev.milestones.length > 0
+                ? prev.milestones
+                : []
           : [];
-      copy[idx] = {
+      const updated = {
         ...prev,
         source,
         target,
@@ -1918,8 +2513,10 @@ export function upsertEntityTag(itemId, entity) {
         caseSensitive,
         scope,
       };
+      copy[idx] = updated;
+      if (useId || !savedAfterEnt) savedAfterEnt = updated;
     } else {
-      copy.push({
+      const created = {
         id: `ent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
         source,
         target,
@@ -1938,9 +2535,87 @@ export function upsertEntityTag(itemId, entity) {
         aliases,
         caseSensitive,
         scope,
-      });
+      };
+      copy.push(created);
+      if (useId || !savedAfterEnt) savedAfterEnt = created;
     }
     return copy;
+  };
+
+  const buildTagCommitMap = () => {
+    if (silentCommit || !groupOrderForEnt.groupId || !savedAfterEnt) {
+      return state.translateState.tagCommitsByGroup || {};
+    }
+    const nextResolvedStyle =
+      savedAfterEnt.categoryId === "char"
+        ? resolveCharacterAtChapter(state, itemId, savedAfterEnt).formattedStyle
+        : "";
+    const resolvedPara = findParaIdxForEntity(curItemData.sourceText, source, aliases, refParaIdx);
+    const resolvedQuote = String(refQuote || source).trim().slice(0, 120);
+
+    if (!beforeSnapshot) {
+      const initDiffs = [{ field: "คำแปล", text: `${source} → ${target}` }];
+      if (note) initDiffs.push({ field: "บริบท", text: note });
+      initDiffs.push({ field: "ขอบเขต", text: scope === "group" ? "🌐 ทั้งกลุ่ม" : "📄 เฉพาะตอนนี้" });
+      return appendCommitsToMap(state.translateState.tagCommitsByGroup, groupOrderForEnt.groupId, [
+        {
+          id: `tc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+          groupId: groupOrderForEnt.groupId,
+          action: commitAction || "create",
+          timestamp: Date.now(),
+          source,
+          target,
+          categoryId,
+          scope,
+          summary: commitAction === "revert" ? `ย้อนค่าคืนเป็น "${source} → ${target}"` : `เพิ่ม Tag ใหม่ (${scope === "group" ? "ทั้งกลุ่ม" : "เฉพาะตอนนี้"})`,
+          diffs: initDiffs,
+          traitDelta: nextResolvedStyle || "",
+          skillDelta: "",
+          refItemId: itemId,
+          refParaIdx: resolvedPara,
+          refQuote: resolvedQuote,
+          beforeSnapshot: null,
+          afterSnapshot: buildEntitySnapshot(savedAfterEnt),
+        },
+      ]);
+    }
+
+    const diffs = computeEntityDiffs(
+      beforeSnapshot,
+      savedAfterEnt,
+      prevResolvedStyle,
+      nextResolvedStyle,
+      state.translateState.tagCategories || []
+    );
+    if (diffs.length === 0 && commitAction !== "revert") {
+      return state.translateState.tagCommitsByGroup || {};
+    }
+    const styleDiff = computeTraitDelta(prevResolvedStyle, nextResolvedStyle);
+    const action = commitAction || "update";
+    return appendCommitsToMap(state.translateState.tagCommitsByGroup, groupOrderForEnt.groupId, [
+      {
+        id: `tc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        groupId: groupOrderForEnt.groupId,
+        action,
+        timestamp: Date.now(),
+        source,
+        target,
+        categoryId,
+        scope,
+        summary:
+          action === "revert"
+            ? `ย้อนค่า "${source}" กลับเป็น "${target}"`
+            : `แก้ไข ${diffs.map((d) => d.field).join(" · ")}`,
+        diffs,
+        traitDelta: styleDiff.isSame ? "" : styleDiff.deltaFormatted,
+        skillDelta: "",
+        refItemId: itemId,
+        refParaIdx: resolvedPara,
+        refQuote: resolvedQuote,
+        beforeSnapshot,
+        afterSnapshot: buildEntitySnapshot(savedAfterEnt),
+      },
+    ]);
   };
 
   if (scope === "group") {
@@ -1955,19 +2630,29 @@ export function upsertEntityTag(itemId, entity) {
         entities: applyToList(cur.entities, id === itemId ? entity.id : undefined),
       };
     }
+    const nextTagCommitsByGroup = buildTagCommitMap();
     setState({
       translateState: {
         ...state.translateState,
+        tagCommitsByGroup: nextTagCommitsByGroup,
         byItem: nextByItem,
       },
     });
     return;
   }
 
-  patchTranslateItem(itemId, (data) => ({
-    ...data,
-    entities: applyToList(data.entities, entity.id),
-  }));
+  const singleEntities = applyToList(curItemData.entities, entity.id);
+  const nextTagCommitsByGroup = buildTagCommitMap();
+  setState({
+    translateState: {
+      ...state.translateState,
+      tagCommitsByGroup: nextTagCommitsByGroup,
+      byItem: {
+        ...state.translateState.byItem,
+        [itemId]: { ...curItemData, entities: singleEntities },
+      },
+    },
+  });
 }
 
 export function importEntitiesToItem(itemId, importedList) {
@@ -1975,6 +2660,11 @@ export function importEntitiesToItem(itemId, importedList) {
   let added = 0;
   const validCatIds = new Set(state.translateState.tagCategories.map((c) => c.id));
   const fallbackCat = state.translateState.tagCategories[0]?.id || "char";
+  const group = findGroupForItem(state, itemId);
+  const groupItemIds = (group?.items || []).map((i) => i.id);
+  const curItemData = getTranslateItemData(state, itemId);
+  const newCommits = [];
+  const entriesToUpsertGroup = [];
 
   patchTranslateItem(itemId, (data) => {
     const list = [...(data.entities || [])];
@@ -1983,7 +2673,9 @@ export function importEntitiesToItem(itemId, importedList) {
       const target = String(raw?.target || "").trim();
       if (!source || !target) continue;
       const idx = list.findIndex((e) => e.source.toLowerCase() === source.toLowerCase());
+      const prevEnt = idx >= 0 ? list[idx] : null;
       const catId = validCatIds.has(raw.categoryId) ? raw.categoryId : fallbackCat;
+      const scope = raw?.scope === "chapter" ? "chapter" : "group";
       const cleanMilestones =
         catId === "char" && Array.isArray(raw?.milestones)
           ? raw.milestones
@@ -2016,17 +2708,73 @@ export function importEntitiesToItem(itemId, importedList) {
         note: String(raw?.note || "").trim(),
         aliases: String(raw?.aliases || "").trim(),
         caseSensitive: Boolean(raw?.caseSensitive),
-        scope: raw?.scope === "group" ? "group" : "chapter",
+        scope,
       };
       if (idx >= 0) {
         list[idx] = entry;
       } else {
         list.push(entry);
       }
+      if (scope === "group") entriesToUpsertGroup.push(entry);
+      if (group?.id) {
+        newCommits.push({
+          id: `tc_${Date.now().toString(36)}_${added}_${Math.random().toString(36).slice(2, 5)}`,
+          groupId: group.id,
+          action: "import",
+          timestamp: Date.now(),
+          source,
+          target,
+          categoryId: catId,
+          scope,
+          summary: prevEnt ? `นำเข้าทับค่าเดิม "${source} → ${target}"` : `นำเข้า Tag ใหม่ "${source} → ${target}"`,
+          diffs: [{ field: "คำแปล", text: prevEnt ? `${prevEnt.target} → ${target}` : `${source} → ${target}` }],
+          traitDelta: "",
+          skillDelta: "",
+          refItemId: itemId,
+          refParaIdx: findParaIdxForEntity(curItemData.sourceText, source, entry.aliases, null),
+          refQuote: source,
+          beforeSnapshot: prevEnt ? buildEntitySnapshot(prevEnt) : null,
+          afterSnapshot: buildEntitySnapshot(entry),
+        });
+      }
       added += 1;
     }
     return { ...data, entities: list };
   });
+
+  if (entriesToUpsertGroup.length > 0 && groupItemIds.length > 1) {
+    const nextByItem = { ...state.translateState.byItem };
+    for (const gid of groupItemIds) {
+      if (gid === itemId) continue;
+      const cur = getTranslateItemData(state, gid);
+      const list = [...(cur.entities || [])];
+      for (const entry of entriesToUpsertGroup) {
+        const sLow = entry.source.toLowerCase();
+        const i = list.findIndex((e) => (e.source || "").toLowerCase() === sLow);
+        if (i >= 0) {
+          list[i] = { ...structuredClone(entry), id: list[i].id };
+        } else {
+          list.push({ ...structuredClone(entry), id: `ent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}` });
+        }
+      }
+      nextByItem[gid] = { ...cur, entities: list };
+    }
+    setState({
+      translateState: {
+        ...state.translateState,
+        byItem: nextByItem,
+      },
+    });
+  }
+
+  if (group?.id && newCommits.length > 0) {
+    setState({
+      translateState: {
+        ...state.translateState,
+        tagCommitsByGroup: appendCommitsToMap(state.translateState.tagCommitsByGroup, group.id, newCommits),
+      },
+    });
+  }
   return added;
 }
 
@@ -2037,64 +2785,156 @@ export function deleteEntityTag(itemId, entityId) {
   const meta = findTranslateItemMeta(itemId);
   const categorySnapshot =
     (state.translateState.tagCategories || []).find((c) => c.id === ent.categoryId) || null;
+  const isGroupScope = ent.scope === "group";
+  const group = findGroupForItem(state, itemId);
   const trashEntry = {
     ...createTrashMeta(),
     kind: "entity",
     mode: "translate",
     itemId,
+    groupId: group?.id || meta.groupId || "",
     itemCode: meta.itemCode,
     itemTitle: meta.itemTitle,
     groupName: meta.groupName,
     categorySnapshot: categorySnapshot ? structuredClone(categorySnapshot) : null,
     payload: structuredClone(ent),
   };
+
+  const nextByItem = { ...state.translateState.byItem };
+  const srcLower = String(ent.source || "").trim().toLowerCase();
+  if (isGroupScope && group?.items?.length) {
+    for (const it of group.items) {
+      const entry = nextByItem[it.id];
+      if (!entry?.entities) continue;
+      nextByItem[it.id] = {
+        ...entry,
+        entities: entry.entities.filter((e) => (e.source || "").trim().toLowerCase() !== srcLower),
+      };
+    }
+  } else {
+    nextByItem[itemId] = {
+      ...cur,
+      entities: (cur.entities || []).filter((e) => e.id !== entityId),
+    };
+  }
+
+  const nextTagCommitsByGroup = appendCommitsToMap(
+    state.translateState.tagCommitsByGroup,
+    group?.id || "",
+    group?.id
+      ? [
+          {
+            id: `tc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+            groupId: group.id,
+            action: "delete",
+            timestamp: Date.now(),
+            source: ent.source,
+            target: ent.target,
+            categoryId: ent.categoryId,
+            scope: isGroupScope ? "group" : "chapter",
+            summary: `ย้าย Tag ลงถังขยะ${isGroupScope ? " (ทั้งกลุ่ม)" : ""}`,
+            diffs: [{ field: "คำแปล", text: `${ent.source} → ${ent.target} (ลบแล้ว)` }],
+            traitDelta: "",
+            skillDelta: "",
+            refItemId: itemId,
+            refParaIdx: findParaIdxForEntity(cur.sourceText, ent.source, ent.aliases, null),
+            refQuote: ent.source,
+            beforeSnapshot: buildEntitySnapshot(ent),
+            afterSnapshot: null,
+          },
+        ]
+      : []
+  );
+
   setState({
     trash: [trashEntry, ...purgeExpiredList(state.trash)],
     translateState: {
       ...state.translateState,
-      byItem: {
-        ...state.translateState.byItem,
-        [itemId]: {
-          ...cur,
-          entities: (cur.entities || []).filter((e) => e.id !== entityId),
-        },
-      },
+      tagCommitsByGroup: nextTagCommitsByGroup,
+      byItem: nextByItem,
     },
   });
   return trashEntry.trashId;
 }
 
-export function globalRenameEntity(sourceWord, newTarget) {
+export function globalRenameEntity(sourceWord, newTarget, refItemId = null) {
   const target = (newTarget || "").trim();
   const srcLower = (sourceWord || "").trim().toLowerCase();
   if (!srcLower || !target) return 0;
 
-  const group = getActiveGroup(state);
-  const groupItemIds = new Set((group?.items || []).map((i) => i.id));
+  const group = refItemId ? findGroupForItem(state, refItemId) : getActiveGroup(state);
+  const groupItemIds = (group?.items || []).map((i) => i.id);
   const nextByItem = { ...state.translateState.byItem };
   let updatedCount = 0;
+  let templateEnt = null;
+  let prevTarget = "";
 
   for (const id of groupItemIds) {
     const entry = nextByItem[id];
-    if (!entry?.entities) continue;
-    let changed = false;
-    const nextEntities = entry.entities.map((e) => {
-      if (e.source.toLowerCase() === srcLower && e.target !== target) {
-        changed = true;
+    const hit = entry?.entities?.find((e) => (e.source || "").toLowerCase() === srcLower);
+    if (hit && !templateEnt) {
+      templateEnt = structuredClone(hit);
+      prevTarget = hit.target;
+    }
+  }
+  if (!templateEnt) return 0;
+
+  for (const id of groupItemIds) {
+    const entry = getTranslateItemData(state, id);
+    const entities = [...(entry.entities || [])];
+    const idx = entities.findIndex((e) => (e.source || "").toLowerCase() === srcLower);
+    if (idx >= 0) {
+      if (entities[idx].target !== target || entities[idx].scope !== "group") {
+        entities[idx] = { ...entities[idx], target, scope: "group" };
+        nextByItem[id] = { ...entry, entities };
         updatedCount += 1;
-        return { ...e, target };
       }
-      return e;
-    });
-    if (changed) {
-      nextByItem[id] = { ...entry, entities: nextEntities };
+    } else {
+      entities.push({
+        ...structuredClone(templateEnt),
+        id: `ent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        target,
+        scope: "group",
+      });
+      nextByItem[id] = { ...entry, entities };
+      updatedCount += 1;
     }
   }
 
   if (updatedCount > 0) {
+    const anchorItem = refItemId || getActiveItem(state)?.id || groupItemIds[0] || "";
+    const anchorData = getTranslateItemData(state, anchorItem);
+    const nextTagCommitsByGroup = appendCommitsToMap(
+      state.translateState.tagCommitsByGroup,
+      group?.id || "",
+      group?.id
+        ? [
+            {
+              id: `tc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+              groupId: group.id,
+              action: "rename",
+              timestamp: Date.now(),
+              source: templateEnt.source,
+              target,
+              categoryId: templateEnt.categoryId,
+              scope: "group",
+              summary: `Global Rename ทั้งเรื่อง (${updatedCount} ตอน)`,
+              diffs: [{ field: "คำแปล", text: `${prevTarget} → ${target}` }],
+              traitDelta: "",
+              skillDelta: "",
+              refItemId: anchorItem,
+              refParaIdx: findParaIdxForEntity(anchorData.sourceText, templateEnt.source, templateEnt.aliases, null),
+              refQuote: templateEnt.source,
+              beforeSnapshot: buildEntitySnapshot(templateEnt),
+              afterSnapshot: buildEntitySnapshot({ ...templateEnt, target, scope: "group" }),
+            },
+          ]
+        : []
+    );
     setState({
       translateState: {
         ...state.translateState,
+        tagCommitsByGroup: nextTagCommitsByGroup,
         byItem: nextByItem,
       },
     });
@@ -2141,6 +2981,7 @@ export function resolveCharacterAtChapter(s = state, itemId, entity) {
   const annotated = rawMilestones
     .map((m) => {
       const meta = itemMetaMap.get(m.fromItemId);
+      const refMeta = itemMetaMap.get(m.refItemId || m.fromItemId);
       const msIndex = meta ? meta.idx : -1;
       const isActive = currentIndex >= 0 && msIndex >= 0 && msIndex <= currentIndex;
       return {
@@ -2148,6 +2989,7 @@ export function resolveCharacterAtChapter(s = state, itemId, entity) {
         msIndex,
         chapterCode: meta?.code || m.fromItemId || "?",
         chapterTitle: meta?.title || "",
+        refChapterCode: refMeta?.code || meta?.code || m.refItemId || m.fromItemId || "?",
         isActive,
       };
     })
@@ -2159,10 +3001,17 @@ export function resolveCharacterAtChapter(s = state, itemId, entity) {
     });
 
   const activeMilestones = annotated.filter((m) => m.isActive);
-  const traitResolved = resolveTraitFormula(
-    entity.defaultStyle || "",
-    activeMilestones.map((m) => m.traitDelta || "")
-  );
+  let traitSeed = entity.defaultStyle || "";
+  let traitDeltas = [];
+  for (const m of activeMilestones) {
+    if (m.afterStyle !== undefined && m.afterStyle !== null && m.afterStyle !== "") {
+      traitSeed = m.afterStyle;
+      traitDeltas = [];
+    } else if (m.traitDelta) {
+      traitDeltas.push(m.traitDelta);
+    }
+  }
+  const traitResolved = resolveTraitFormula(traitSeed, traitDeltas);
   const skillResolved = resolveTraitFormula(
     "",
     activeMilestones.map((m) => m.skillDelta || "")
@@ -2211,6 +3060,7 @@ export function upsertEntityMilestone(itemId, entityId, milestone) {
   if (!ent) return null;
   const fromItemId = (milestone.fromItemId || itemId || "").trim();
   if (!fromItemId) return null;
+  const beforeSnapshot = buildEntitySnapshot(ent);
   const entry = {
     id: milestone.id || `ms_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
     fromItemId,
@@ -2219,6 +3069,11 @@ export function upsertEntityMilestone(itemId, entityId, milestone) {
     traitDelta: String(milestone.traitDelta || "").trim(),
     skillDelta: String(milestone.skillDelta || "").trim(),
     trigger: String(milestone.trigger || "").trim(),
+    ...(milestone.afterStyle ? { afterStyle: String(milestone.afterStyle).trim() } : {}),
+    ...(milestone.autoGit ? { autoGit: true } : {}),
+    refItemId: String(milestone.refItemId || fromItemId).trim(),
+    refParaIdx: Number.isInteger(milestone.refParaIdx) ? milestone.refParaIdx : null,
+    refQuote: String(milestone.refQuote || "").trim(),
   };
   const existing = Array.isArray(ent.milestones) ? [...ent.milestones] : [];
   const idx = existing.findIndex((m) => m.id === entry.id);
@@ -2226,6 +3081,37 @@ export function upsertEntityMilestone(itemId, entityId, milestone) {
   else existing.push(entry);
   const sourceKey = String(ent.source || "").trim().toLowerCase();
   syncCharacterMilestonesInGroup(itemId, sourceKey, existing);
+  const { groupId, items } = getGroupOrderedItems(state, itemId);
+  const chCode = items.find((it) => it.id === fromItemId)?.code || fromItemId;
+  if (groupId) {
+    const deltaSummary = [entry.traitDelta, entry.skillDelta].filter(Boolean).join(" · ") || entry.trigger || "-";
+    setState({
+      translateState: {
+        ...state.translateState,
+        tagCommitsByGroup: appendCommitsToMap(state.translateState.tagCommitsByGroup, groupId, [
+          {
+            id: `tc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+            groupId,
+            action: "milestone",
+            timestamp: Date.now(),
+            source: ent.source,
+            target: ent.target,
+            categoryId: ent.categoryId,
+            scope: ent.scope === "chapter" ? "chapter" : "group",
+            summary: `${idx >= 0 ? "แก้ไข" : "บันทึก"}จุดเปลี่ยนตั้งแต่ ${chCode}`,
+            diffs: [{ field: "จุดเปลี่ยน", text: deltaSummary }],
+            traitDelta: entry.traitDelta,
+            skillDelta: entry.skillDelta,
+            refItemId: entry.refItemId || fromItemId,
+            refParaIdx: entry.refParaIdx,
+            refQuote: entry.refQuote || entry.trigger || ent.source,
+            beforeSnapshot,
+            afterSnapshot: buildEntitySnapshot({ ...ent, milestones: existing }),
+          },
+        ]),
+      },
+    });
+  }
   return entry;
 }
 
@@ -2233,9 +3119,41 @@ export function deleteEntityMilestone(itemId, entityId, milestoneId) {
   const cur = getTranslateItemData(state, itemId);
   const ent = (cur.entities || []).find((e) => e.id === entityId);
   if (!ent) return;
+  const beforeSnapshot = buildEntitySnapshot(ent);
+  const removed = (Array.isArray(ent.milestones) ? ent.milestones : []).find((m) => m.id === milestoneId);
   const nextMilestones = (Array.isArray(ent.milestones) ? ent.milestones : []).filter((m) => m.id !== milestoneId);
   const sourceKey = String(ent.source || "").trim().toLowerCase();
   syncCharacterMilestonesInGroup(itemId, sourceKey, nextMilestones);
+  const { groupId, items } = getGroupOrderedItems(state, itemId);
+  if (groupId && removed) {
+    const chCode = items.find((it) => it.id === removed.fromItemId)?.code || removed.fromItemId;
+    setState({
+      translateState: {
+        ...state.translateState,
+        tagCommitsByGroup: appendCommitsToMap(state.translateState.tagCommitsByGroup, groupId, [
+          {
+            id: `tc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+            groupId,
+            action: "milestone",
+            timestamp: Date.now(),
+            source: ent.source,
+            target: ent.target,
+            categoryId: ent.categoryId,
+            scope: ent.scope === "chapter" ? "chapter" : "group",
+            summary: `ลบจุดเปลี่ยนตั้งแต่ ${chCode}`,
+            diffs: [{ field: "ลบจุดเปลี่ยน", text: [removed.traitDelta, removed.skillDelta, removed.trigger].filter(Boolean).join(" · ") || chCode }],
+            traitDelta: removed.traitDelta || "",
+            skillDelta: removed.skillDelta || "",
+            refItemId: removed.fromItemId || itemId,
+            refParaIdx: removed.refParaIdx ?? null,
+            refQuote: removed.refQuote || removed.trigger || ent.source,
+            beforeSnapshot,
+            afterSnapshot: buildEntitySnapshot({ ...ent, milestones: nextMilestones }),
+          },
+        ]),
+      },
+    });
+  }
 }
 
 export function getRelationMilestonesForPair(s = state, itemId, speaker, listener) {
@@ -2252,6 +3170,7 @@ export function getRelationMilestonesForPair(s = state, itemId, speaker, listene
     .filter((m) => (m.speaker || "").trim().toLowerCase() === sp && (m.listener || "").trim().toLowerCase() === li)
     .map((m) => {
       const meta = itemMetaMap.get(m.fromItemId);
+      const refMeta = itemMetaMap.get(m.refItemId || m.fromItemId);
       const msIndex = meta ? meta.idx : -1;
       const isActive = currentIndex >= 0 && msIndex >= 0 && msIndex <= currentIndex;
       return {
@@ -2259,6 +3178,7 @@ export function getRelationMilestonesForPair(s = state, itemId, speaker, listene
         msIndex,
         chapterCode: meta?.code || m.fromItemId || "?",
         chapterTitle: meta?.title || "",
+        refChapterCode: refMeta?.code || meta?.code || m.refItemId || m.fromItemId || "?",
         isActive,
       };
     })
@@ -2270,13 +3190,214 @@ export function getRelationMilestonesForPair(s = state, itemId, speaker, listene
     });
 }
 
+function findParaIdxForQuote(sourceText, quote, fallbackParaIdx = null) {
+  const q = String(quote || "").trim().toLowerCase();
+  if (q && sourceText) {
+    const paras = splitParagraphs(sourceText);
+    const hit = paras.findIndex((p) => p.toLowerCase().includes(q));
+    if (hit >= 0) return hit;
+    const shortQ = q.slice(0, 32);
+    if (shortQ.length >= 6) {
+      const hitShort = paras.findIndex((p) => p.toLowerCase().includes(shortQ));
+      if (hitShort >= 0) return hitShort;
+    }
+  }
+  return Number.isInteger(fallbackParaIdx) && fallbackParaIdx >= 0 ? fallbackParaIdx : null;
+}
+
+function comparePairSocialState(prev, next) {
+  const clean = (v) => String(v || "").trim();
+  const diffParts = [];
+  if (clean(prev?.relation) !== clean(next?.relation)) {
+    diffParts.push(`บริบท: ${clean(prev?.relation) || "-"} → ${clean(next?.relation) || "-"}`);
+  }
+  if (clean(prev?.selfPronoun) !== clean(next?.selfPronoun)) {
+    diffParts.push(`แทนตัว: ${clean(prev?.selfPronoun) || "อัตโนมัติ"} → ${clean(next?.selfPronoun) || "อัตโนมัติ"}`);
+  }
+  if (clean(prev?.addressTerm) !== clean(next?.addressTerm)) {
+    diffParts.push(`เรียก: ${clean(prev?.addressTerm) || "อัตโนมัติ"} → ${clean(next?.addressTerm) || "อัตโนมัติ"}`);
+  }
+  if (clean(prev?.particle) !== clean(next?.particle)) {
+    diffParts.push(`หางเสียง: ${clean(prev?.particle) || "อัตโนมัติ"} → ${clean(next?.particle) || "อัตโนมัติ"}`);
+  }
+  const styleDiff = computeTraitDelta(prev?.speechStyle || "", next?.speechStyle || "");
+  if (!styleDiff.isSame) {
+    diffParts.push(`หมวก: ${styleDiff.deltaFormatted || "ปรับปรุง"}`);
+  }
+  return {
+    isSame: diffParts.length === 0,
+    styleDelta: styleDiff.deltaFormatted,
+    diffParts,
+  };
+}
+
+export function syncPairGitCommit(itemId, card, options = {}) {
+  const { amendHead = false, refParaIdx = null } = options || {};
+  const speaker = String(card?.speaker || "").trim();
+  const listener = String(card?.listener || "").trim();
+  if (
+    !speaker ||
+    !listener ||
+    speaker === "?" ||
+    listener === "?" ||
+    speaker === "ตัวละคร A" ||
+    listener === "ตัวละคร B"
+  ) {
+    return null;
+  }
+  const groupOrder = getGroupOrderedItems(state, itemId);
+  if (!groupOrder.groupId) return null;
+
+  const itemData = getTranslateItemData(state, itemId);
+  const paraIdx = findParaIdxForQuote(itemData.sourceText, card.quote, refParaIdx);
+  const refQuote = String(card.quote || "").trim().slice(0, 160);
+  const relTimeline = getRelationMilestonesForPair(state, itemId, speaker, listener);
+  const priorActive = relTimeline.filter((m) => m.isActive && m.fromItemId !== itemId);
+  const prevHead = priorActive[priorActive.length - 1] || null;
+  const sameChapterCommit = relTimeline.find((m) => m.fromItemId === itemId) || null;
+
+  const presets = state.translateState?.relationPresets || DEFAULT_RELATION_PRESETS;
+  const matchedPreset = presets.find((p) => (p.label || "").trim().toLowerCase() === String(card.relation || "").trim().toLowerCase()) || null;
+  const styleAddOn = matchedPreset
+    ? computeTraitDelta(matchedPreset.style || "", card.speechStyle || "").deltaFormatted
+    : formatTraitTokens(parseTraitTokens(card.speechStyle || ""));
+  const spEnt = findCharacterEntity(state, itemId, speaker);
+  const speakerCoreSnapshot = spEnt ? resolveCharacterAtChapter(state, itemId, spEnt).formattedStyle : "";
+
+  if (amendHead && prevHead) {
+    upsertRelationMilestone(itemId, {
+      ...prevHead,
+      id: prevHead.id,
+      speaker,
+      listener,
+      gender: card.gender || prevHead.gender || "ไม่ระบุ",
+      fromItemId: prevHead.fromItemId,
+      relation: card.relation || "",
+      selfPronoun: card.selfPronoun || "",
+      addressTerm: card.addressTerm || "",
+      particle: card.particle || "",
+      speechStyle: card.speechStyle || "",
+      basePreset: matchedPreset?.label || "",
+      presetDefaultStyle: matchedPreset?.style || "",
+      styleAddOn,
+      speakerCoreSnapshot,
+    });
+    if (sameChapterCommit?.autoGit) {
+      deleteRelationMilestone(itemId, sameChapterCommit.id);
+    }
+    return { action: "amended", chapterCode: prevHead.chapterCode };
+  }
+
+  if (prevHead) {
+    const cmp = comparePairSocialState(prevHead, card);
+    if (cmp.isSame) {
+      if (sameChapterCommit?.autoGit) {
+        deleteRelationMilestone(itemId, sameChapterCommit.id);
+      }
+      return { action: "unchanged", chapterCode: prevHead.chapterCode };
+    }
+    upsertRelationMilestone(itemId, {
+      id: sameChapterCommit?.id,
+      speaker,
+      listener,
+      gender: card.gender || "ไม่ระบุ",
+      fromItemId: itemId,
+      direction: sameChapterCommit?.direction || "shift",
+      relation: card.relation || "",
+      selfPronoun: card.selfPronoun || "",
+      addressTerm: card.addressTerm || "",
+      particle: card.particle || "",
+      speechStyle: card.speechStyle || "",
+      trigger: sameChapterCommit?.trigger || "",
+      isInitial: false,
+      autoGit: true,
+      basePreset: matchedPreset?.label || "",
+      presetDefaultStyle: matchedPreset?.style || "",
+      styleAddOn,
+      speakerCoreSnapshot,
+      styleDelta: cmp.styleDelta,
+      diffSummary: cmp.diffParts.join(" · "),
+      refItemId: itemId,
+      refParaIdx: paraIdx,
+      refQuote,
+    });
+    return {
+      action: sameChapterCommit ? "updated_commit" : "created_commit",
+      diffSummary: cmp.diffParts.join(" · "),
+    };
+  }
+
+  upsertRelationMilestone(itemId, {
+    id: sameChapterCommit?.id,
+    speaker,
+    listener,
+    gender: card.gender || "ไม่ระบุ",
+    fromItemId: itemId,
+    direction: sameChapterCommit?.direction || "shift",
+    relation: card.relation || "",
+    selfPronoun: card.selfPronoun || "",
+    addressTerm: card.addressTerm || "",
+    particle: card.particle || "",
+    speechStyle: card.speechStyle || "",
+    trigger: sameChapterCommit?.trigger || "",
+    isInitial: true,
+    autoGit: true,
+    basePreset: matchedPreset?.label || "",
+    presetDefaultStyle: matchedPreset?.style || "",
+    styleAddOn,
+    speakerCoreSnapshot,
+    styleDelta: "",
+    diffSummary: "ตั้งค่าเริ่มต้นคู่นี้",
+    refItemId: itemId,
+    refParaIdx: paraIdx,
+    refQuote,
+  });
+  return { action: sameChapterCommit ? "updated_initial" : "created_initial" };
+}
+
 export function upsertRelationMilestone(itemId, milestone) {
-  const { groupId } = getGroupOrderedItems(state, itemId);
+  const { groupId, items } = getGroupOrderedItems(state, itemId);
   if (!groupId) return null;
   const speaker = String(milestone.speaker || "").trim();
   const listener = String(milestone.listener || "").trim();
   const fromItemId = String(milestone.fromItemId || itemId || "").trim();
   if (!speaker || !listener || !fromItemId) return null;
+
+  const presets = state.translateState?.relationPresets || DEFAULT_RELATION_PRESETS;
+  const matchedPreset = presets.find((p) => (p.label || "").trim().toLowerCase() === String(milestone.relation || "").trim().toLowerCase()) || null;
+  const styleAddOn =
+    milestone.styleAddOn !== undefined
+      ? String(milestone.styleAddOn || "").trim()
+      : matchedPreset
+        ? computeTraitDelta(matchedPreset.style || "", milestone.speechStyle || "").deltaFormatted
+        : formatTraitTokens(parseTraitTokens(milestone.speechStyle || ""));
+
+  const allByGroup = { ...(state.translateState?.relationTimelinesByGroup || {}) };
+  const list = [...(allByGroup[groupId] || [])];
+  const prevIdx = milestone.id ? list.findIndex((m) => m.id === milestone.id) : -1;
+  const prevEntry = prevIdx >= 0 ? list[prevIdx] : null;
+
+  let diffSummary = milestone.diffSummary !== undefined ? String(milestone.diffSummary || "").trim() : prevEntry?.diffSummary || "";
+  let styleDelta = milestone.styleDelta !== undefined ? String(milestone.styleDelta || "").trim() : prevEntry?.styleDelta || "";
+  let isInitial = milestone.isInitial !== undefined ? Boolean(milestone.isInitial) : Boolean(prevEntry?.isInitial);
+  if (!diffSummary) {
+    const orderIdx = items.findIndex((it) => it.id === fromItemId);
+    const prior = list
+      .filter((m) => m.id !== milestone.id && (m.speaker || "").trim().toLowerCase() === speaker.toLowerCase() && (m.listener || "").trim().toLowerCase() === listener.toLowerCase())
+      .map((m) => ({ m, idx: items.findIndex((it) => it.id === m.fromItemId) }))
+      .filter((x) => x.idx >= 0 && orderIdx >= 0 && x.idx < orderIdx)
+      .sort((a, b) => a.idx - b.idx);
+    if (prior.length > 0) {
+      const cmp = comparePairSocialState(prior[prior.length - 1].m, milestone);
+      diffSummary = cmp.diffParts.join(" · ");
+      styleDelta = cmp.styleDelta;
+      isInitial = false;
+    } else {
+      diffSummary = "ตั้งค่าเริ่มต้นคู่นี้";
+      isInitial = true;
+    }
+  }
+
   const entry = {
     id: milestone.id || `rms_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
     speaker,
@@ -2287,14 +3408,32 @@ export function upsertRelationMilestone(itemId, milestone) {
     relation: String(milestone.relation || "").trim(),
     selfPronoun: String(milestone.selfPronoun || "").trim(),
     addressTerm: String(milestone.addressTerm || "").trim(),
-    particle: String(milestone.particle || "ไม่ใส่").trim() || "ไม่ใส่",
+    particle: String(milestone.particle || "").trim(),
     speechStyle: String(milestone.speechStyle || "").trim(),
     trigger: String(milestone.trigger || "").trim(),
+    isInitial,
+    autoGit: Boolean(milestone.autoGit ?? prevEntry?.autoGit ?? false),
+    basePreset: milestone.basePreset !== undefined ? String(milestone.basePreset || "").trim() : matchedPreset?.label || "",
+    presetDefaultStyle:
+      milestone.presetDefaultStyle !== undefined
+        ? String(milestone.presetDefaultStyle || "").trim()
+        : matchedPreset?.style || "",
+    styleAddOn,
+    speakerCoreSnapshot:
+      milestone.speakerCoreSnapshot !== undefined
+        ? String(milestone.speakerCoreSnapshot || "").trim()
+        : prevEntry?.speakerCoreSnapshot || "",
+    styleDelta,
+    diffSummary,
+    refItemId: String(milestone.refItemId || prevEntry?.refItemId || fromItemId).trim(),
+    refParaIdx: Number.isInteger(milestone.refParaIdx)
+      ? milestone.refParaIdx
+      : Number.isInteger(prevEntry?.refParaIdx)
+        ? prevEntry.refParaIdx
+        : null,
+    refQuote: String(milestone.refQuote !== undefined ? milestone.refQuote : prevEntry?.refQuote || "").trim(),
   };
-  const allByGroup = { ...(state.translateState?.relationTimelinesByGroup || {}) };
-  const list = [...(allByGroup[groupId] || [])];
-  const idx = list.findIndex((m) => m.id === entry.id);
-  if (idx >= 0) list[idx] = entry;
+  if (prevIdx >= 0) list[prevIdx] = entry;
   else list.push(entry);
   allByGroup[groupId] = list;
   setState({
@@ -2319,6 +3458,121 @@ export function deleteRelationMilestone(itemId, milestoneId) {
   });
 }
 
+export function getAllGroupRelationTimelines(s = state, itemId) {
+  const { groupId, items, currentIndex } = getGroupOrderedItems(s, itemId);
+  if (!groupId) return { groupId: "", items: [], currentIndex: -1, milestones: [], pairs: [] };
+  const rawList = s.translateState?.relationTimelinesByGroup?.[groupId] || [];
+  const itemMetaMap = new Map();
+  items.forEach((it, idx) => itemMetaMap.set(it.id, { idx, code: it.code || it.id, title: it.title || "" }));
+
+  const milestones = rawList
+    .map((m) => {
+      const meta = itemMetaMap.get(m.fromItemId);
+      const refMeta = itemMetaMap.get(m.refItemId || m.fromItemId);
+      const msIndex = meta ? meta.idx : -1;
+      const isActive = currentIndex >= 0 && msIndex >= 0 && msIndex <= currentIndex;
+      return {
+        ...m,
+        msIndex,
+        chapterCode: meta?.code || m.fromItemId || "?",
+        chapterTitle: meta?.title || "",
+        refChapterCode: refMeta?.code || meta?.code || m.refItemId || m.fromItemId || "?",
+        isActive,
+      };
+    })
+    .sort((a, b) => {
+      if (a.msIndex === -1 && b.msIndex === -1) return 0;
+      if (a.msIndex === -1) return 1;
+      if (b.msIndex === -1) return -1;
+      return a.msIndex - b.msIndex;
+    });
+
+  const pairMap = new Map();
+  for (const m of milestones) {
+    const pairKey = `${(m.speaker || "").trim().toLowerCase()}::${(m.listener || "").trim().toLowerCase()}`;
+    if (!pairMap.has(pairKey)) {
+      pairMap.set(pairKey, {
+        pairKey,
+        speaker: m.speaker,
+        listener: m.listener,
+        milestones: [],
+        activeLatest: null,
+      });
+    }
+    const bucket = pairMap.get(pairKey);
+    bucket.milestones.push(m);
+    if (m.isActive) bucket.activeLatest = m;
+  }
+
+  return {
+    groupId,
+    items,
+    currentIndex,
+    milestones,
+    pairs: [...pairMap.values()],
+  };
+}
+
+export function getAllGroupCharacterTimelines(s = state, itemId) {
+  const { groupId, items, currentIndex } = getGroupOrderedItems(s, itemId);
+  if (!groupId) return { groupId: "", items: [], currentIndex: -1, characters: [], totalMilestones: 0 };
+  const charMap = new Map();
+  const orderedIds = [
+    ...(itemId ? [itemId] : []),
+    ...items.map((it) => it.id).filter((id) => id !== itemId),
+  ];
+  for (const id of orderedIds) {
+    const entry = s.translateState?.byItem?.[id];
+    for (const ent of entry?.entities || []) {
+      if (ent.categoryId !== "char") continue;
+      const key = String(ent.source || "").trim().toLowerCase();
+      if (!key) continue;
+      const prev = charMap.get(key);
+      const entMs = Array.isArray(ent.milestones) ? ent.milestones.length : 0;
+      const prevMs = Array.isArray(prev?.entity?.milestones) ? prev.entity.milestones.length : 0;
+      if (!prev || entMs > prevMs) {
+        charMap.set(key, { entity: ent, ownerItemId: id });
+      }
+    }
+  }
+  let totalMilestones = 0;
+  const characters = [...charMap.values()].map(({ entity, ownerItemId }) => {
+    const resolved = resolveCharacterAtChapter(s, itemId, entity);
+    totalMilestones += resolved.allMilestones.length;
+    return { entity, ownerItemId, resolved };
+  });
+  characters.sort((a, b) => b.resolved.allMilestones.length - a.resolved.allMilestones.length);
+  return { groupId, items, currentIndex, characters, totalMilestones };
+}
+
+export function buildEffectiveDialogues(s = state, itemId, chapterDialogues = []) {
+  const base = Array.isArray(chapterDialogues) ? [...chapterDialogues] : [];
+  const { pairs } = getAllGroupRelationTimelines(s, itemId);
+  const existingRulePairs = new Set(
+    base
+      .filter((d) => !String(d.quote || "").trim())
+      .map((d) => `${(d.speaker || "").trim().toLowerCase()}::${(d.listener || "").trim().toLowerCase()}`)
+  );
+  for (const pair of pairs) {
+    const active = pair.activeLatest;
+    if (!active || existingRulePairs.has(pair.pairKey)) continue;
+    base.push({
+      id: `grp_rule_${active.id}`,
+      quote: "",
+      speaker: active.speaker,
+      listener: active.listener,
+      gender: active.gender || "ไม่ระบุ",
+      relation: active.relation || "",
+      speechStyle: active.speechStyle || "",
+      selfPronoun: active.selfPronoun || "",
+      addressTerm: active.addressTerm || "",
+      particle: active.particle || "",
+      isGroupRule: true,
+    });
+  }
+  return base;
+}
+
 export function findBookDialogueProfile(s = state, speaker, listener, itemId = null) {
   const sp = String(speaker || "").trim().toLowerCase();
   const li = String(listener || "").trim().toLowerCase();
@@ -2329,12 +3583,16 @@ export function findBookDialogueProfile(s = state, speaker, listener, itemId = n
   if (activeRel.length > 0) {
     const latest = activeRel[activeRel.length - 1];
     return {
+      milestoneId: latest.id,
+      fromItemId: latest.fromItemId,
       gender: latest.gender || "ไม่ระบุ",
       relation: latest.relation || "",
       selfPronoun: latest.selfPronoun || "",
       addressTerm: latest.addressTerm || "",
-      particle: latest.particle || "ไม่ใส่",
+      particle: latest.particle || "",
       speechStyle: latest.speechStyle || "",
+      basePreset: latest.basePreset || "",
+      styleAddOn: latest.styleAddOn || "",
       fromMilestone: true,
       chapterCode: latest.chapterCode,
     };
@@ -2345,13 +3603,15 @@ export function findBookDialogueProfile(s = state, speaker, listener, itemId = n
     const entry = s.translateState?.byItem?.[id];
     for (const d of entry?.dialogues || []) {
       if ((d.speaker || "").trim().toLowerCase() === sp && (d.listener || "").trim().toLowerCase() === li) {
+        const chCode = (group?.items || []).find((i) => i.id === id)?.code || id;
         return {
           gender: d.gender || "ไม่ระบุ",
           relation: d.relation || "",
           selfPronoun: d.selfPronoun || "",
           addressTerm: d.addressTerm || "",
-          particle: d.particle || "ไม่ใส่",
+          particle: d.particle || "",
           speechStyle: d.speechStyle || "",
+          chapterCode: chCode,
         };
       }
     }
@@ -2366,7 +3626,7 @@ export function getBookDialogueSuggestions(s = state) {
   };
 }
 
-export function upsertRelationPreset({ id, label, self = "", addr = "", particle = "ไม่ใส่", gender = "ไม่ระบุ", style = "" }, { silent = false } = {}) {
+export function upsertRelationPreset({ id, label, self = "", addr = "", particle = "", gender = "ไม่ระบุ", style = "" }, { silent = false } = {}) {
   const cleanLabel = String(label || "").trim();
   if (!cleanLabel) return null;
   const list = [...(state.translateState?.relationPresets || DEFAULT_RELATION_PRESETS)];
@@ -2379,7 +3639,7 @@ export function upsertRelationPreset({ id, label, self = "", addr = "", particle
     label: cleanLabel,
     self: String(self || "").trim(),
     addr: String(addr || "").trim(),
-    particle: String(particle || "ไม่ใส่").trim() || "ไม่ใส่",
+    particle: String(particle || "").trim(),
     gender: String(gender || "ไม่ระบุ").trim() || "ไม่ระบุ",
     style: String(style || "").trim(),
     isCustom: idx >= 0 ? Boolean(list[idx].isCustom) : true,
@@ -2506,11 +3766,12 @@ export function findCharacterEntity(s = state, itemId, name) {
   );
 }
 
-export function addDialogueCard(itemId, initial = {}) {
-  const speaker = (initial.speaker || "Arthur").trim();
-  const listener = (initial.listener || "Elina").trim();
-  const saved = findBookDialogueProfile(state, speaker, listener, itemId);
-  const charEnt = findCharacterEntity(state, itemId, speaker);
+export function addDialogueCard(itemId, initial = {}, options = {}) {
+  const speaker = String(initial.speaker ?? "").trim();
+  const listener = String(initial.listener ?? "").trim();
+  const hasRealNames = Boolean(speaker && listener);
+  const saved = hasRealNames ? findBookDialogueProfile(state, speaker, listener, itemId) : null;
+  const charEnt = speaker ? findCharacterEntity(state, itemId, speaker) : null;
   const resolvedGender =
     initial.gender && initial.gender !== "ไม่ระบุ"
       ? initial.gender
@@ -2518,30 +3779,41 @@ export function addDialogueCard(itemId, initial = {}) {
         ? charEnt.gender
         : saved?.gender || "ไม่ระบุ";
   const newId = `dlg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
-  patchTranslateItem(itemId, (data) => {
-    const list = data.dialogues || [];
-    list.push({
-      id: newId,
-      quote: (initial.quote || "พิมพ์ประโยคบทพูดที่นี่...").trim(),
-      speaker,
-      listener,
-      gender: resolvedGender.trim(),
-      relation: (initial.relation || saved?.relation || "เพื่อน → เพื่อน").trim(),
-      speechStyle: (initial.speechStyle ?? saved?.speechStyle ?? "").trim(),
-      selfPronoun: (initial.selfPronoun ?? saved?.selfPronoun ?? "").trim(),
-      addressTerm: (initial.addressTerm ?? saved?.addressTerm ?? "").trim(),
-      particle: (initial.particle ?? saved?.particle ?? "").trim(),
-    });
-    return { ...data, dialogues: list };
-  });
+  const card = {
+    id: newId,
+    quote: String(initial.quote ?? "").trim(),
+    speaker,
+    listener,
+    gender: resolvedGender.trim(),
+    relation: (initial.relation || saved?.relation || "").trim(),
+    speechStyle: (initial.speechStyle ?? saved?.speechStyle ?? "").trim(),
+    selfPronoun: (initial.selfPronoun ?? saved?.selfPronoun ?? "").trim(),
+    addressTerm: (initial.addressTerm ?? saved?.addressTerm ?? "").trim(),
+    particle: (initial.particle ?? saved?.particle ?? "").trim(),
+  };
+  patchTranslateItem(itemId, (data) => ({
+    ...data,
+    dialogues: [...(data.dialogues || []), card],
+  }));
+  if (hasRealNames && initial.skipGitSync !== true) {
+    syncPairGitCommit(itemId, card, options);
+  }
   return newId;
 }
 
-export function updateDialogueCard(itemId, cardId, patch) {
+export function updateDialogueCard(itemId, cardId, patch, options = {}) {
+  let updatedCard = null;
   patchTranslateItem(itemId, (data) => ({
     ...data,
-    dialogues: (data.dialogues || []).map((d) => (d.id === cardId ? { ...d, ...patch } : d)),
+    dialogues: (data.dialogues || []).map((d) => {
+      if (d.id !== cardId) return d;
+      updatedCard = { ...d, ...patch };
+      return updatedCard;
+    }),
   }));
+  if (updatedCard && options.skipGitSync !== true) {
+    syncPairGitCommit(itemId, updatedCard, options);
+  }
 }
 
 export function deleteDialogueCard(itemId, cardId) {
@@ -2685,7 +3957,7 @@ export async function runAutoScan(itemId) {
         note: e.note || "",
         aliases: "",
         caseSensitive: false,
-        scope: "chapter",
+        scope: "group",
       }));
 
     const existingQuotes = new Set((data.dialogues || []).map((d) => d.quote.toLowerCase()));
@@ -2705,11 +3977,51 @@ export async function runAutoScan(itemId) {
       }));
 
     const log = `✅ [${result.model}] ${result.summary || `เพิ่มคำเฉพาะ ${newEntities.length} คำ และบทพูด ${newDialogues.length} ประโยค`}`;
-    patchTranslateItem(itemId, (d) => ({
-      ...d,
-      entities: [...(d.entities || []), ...newEntities],
-      dialogues: [...(d.dialogues || []), ...newDialogues],
-    }));
+    const scanGroup = findGroupForItem(state, itemId);
+    const nextByItem = { ...state.translateState.byItem };
+    const targetIds = scanGroup?.items?.length ? scanGroup.items.map((i) => i.id) : [itemId];
+    for (const tid of targetIds) {
+      const cur = getTranslateItemData(state, tid);
+      if (tid === itemId) {
+        nextByItem[tid] = {
+          ...cur,
+          entities: [...(cur.entities || []), ...newEntities],
+          dialogues: [...(cur.dialogues || []), ...newDialogues],
+        };
+      } else if (newEntities.length > 0) {
+        const curSrc = new Set((cur.entities || []).map((e) => (e.source || "").toLowerCase()));
+        const toAdd = newEntities
+          .filter((e) => !curSrc.has(e.source.toLowerCase()))
+          .map((e) => ({ ...structuredClone(e), id: `ent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}` }));
+        if (toAdd.length > 0) {
+          nextByItem[tid] = { ...cur, entities: [...(cur.entities || []), ...toAdd] };
+        }
+      }
+    }
+    const scanCommits = scanGroup?.id
+      ? newEntities.map((e, i) => ({
+          id: `tc_${Date.now().toString(36)}_scan_${i}_${Math.random().toString(36).slice(2, 5)}`,
+          groupId: scanGroup.id,
+          action: "ai_scan",
+          timestamp: Date.now(),
+          source: e.source,
+          target: e.target,
+          categoryId: e.categoryId,
+          scope: e.scope === "chapter" ? "chapter" : "group",
+          summary: `AI สแกนเพิ่ม Tag ใหม่ (${result.model})`,
+          diffs: [
+            { field: "คำแปล", text: `${e.source} → ${e.target}` },
+            ...(e.note ? [{ field: "บริบท", text: e.note }] : []),
+          ],
+          traitDelta: e.defaultStyle || "",
+          skillDelta: "",
+          refItemId: itemId,
+          refParaIdx: findParaIdxForEntity(data.sourceText, e.source, e.aliases, null),
+          refQuote: e.source,
+          beforeSnapshot: null,
+          afterSnapshot: buildEntitySnapshot(e),
+        }))
+      : [];
     setState({
       aiBusy: false,
       translateJob: null,
@@ -2718,6 +4030,8 @@ export async function runAutoScan(itemId) {
         ...state.translateState,
         autoCheckLog: log,
         activeStep: 2,
+        tagCommitsByGroup: appendCommitsToMap(state.translateState.tagCommitsByGroup, scanGroup?.id || "", scanCommits),
+        byItem: nextByItem,
       },
     });
     return { ok: true, demo: false, message: log };
@@ -2728,6 +4042,24 @@ export async function runAutoScan(itemId) {
 }
 
 let activeTranslateAbort = null;
+let activeBatchParaAbort = null;
+
+export function cancelBatchParaJob() {
+  if (activeBatchParaAbort) {
+    activeBatchParaAbort.abort();
+    activeBatchParaAbort = null;
+  }
+  const job = state.batchParaJob;
+  if (job && job.status === "running") {
+    setState(
+      {
+        aiBusy: false,
+        batchParaJob: null,
+      },
+      { persist: false }
+    );
+  }
+}
 
 function abortableSleep(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -2994,7 +4326,7 @@ export async function runTranslate(itemId, { resume = false } = {}) {
         sourceText: data.sourceText,
         language: meta.groupTag || "AUTO",
         entities: resolvedEntities,
-        dialogues: data.dialogues || [],
+        dialogues: buildEffectiveDialogues(state, itemId, data.dialogues || []),
         traitCatalog,
         model: state.gemini.model,
         startIndex,
@@ -3257,7 +4589,7 @@ export async function runRetranslateParagraph(itemId, paraIdx, { instruction = "
         paraIndex: paraIdx,
         language: meta.groupTag || "AUTO",
         entities: resolvedEntities,
-        dialogues: data.dialogues || [],
+        dialogues: buildEffectiveDialogues(state, itemId, data.dialogues || []),
         traitCatalog,
         prevContext,
         nextSourceHint,
@@ -3344,6 +4676,372 @@ export async function runPolishParagraph(itemId, paraIdx, { tightness, mood, cus
   } catch (err) {
     setState({ aiBusy: false }, { persist: false });
     return { ok: false, message: `❌ ปรับจูนด้วย Gemini ไม่สำเร็จ: ${err.message}` };
+  }
+}
+
+export async function runPolishParagraphs(itemId, paraIndices, { tightness, mood, customInstruction }) {
+  if (state.aiBusy || state.retranslatingPara || state.batchParaJob?.status === "running") {
+    return { ok: false, message: "⏳ กรุณารอให้งาน AI ปัจจุบันเสร็จก่อนครับ" };
+  }
+  const data = getTranslateItemData(state, itemId);
+  const paras = splitParagraphs(data.finalText || data.aiRawText);
+  const srcParas = splitParagraphs(data.sourceText);
+  const indices = [...new Set((paraIndices || []).map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n < paras.length && paras[n]?.trim()))].sort((a, b) => a - b);
+  if (indices.length === 0) {
+    return { ok: false, message: "⚠️ ยังไม่มีข้อความในย่อหน้าที่เลือกให้ปรับครับ" };
+  }
+
+  const label = (customInstruction || "").trim() || `กระชับ ${tightness}% · อารมณ์ ${mood}%`;
+  const CHUNK_SIZE = 6;
+  const totalChunks = Math.ceil(indices.length / CHUNK_SIZE);
+  const abortCtrl = new AbortController();
+  activeBatchParaAbort = abortCtrl;
+  const collected = [];
+
+  setState(
+    {
+      aiBusy: true,
+      batchParaJob: {
+        itemId,
+        mode: "polish",
+        status: "running",
+        completed: 0,
+        total: indices.length,
+        currentChunk: 1,
+        totalChunks,
+      },
+    },
+    { persist: false }
+  );
+
+  const sleepAbortable = (ms) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, ms);
+      abortCtrl.signal.addEventListener("abort", () => {
+        clearTimeout(t);
+        reject(new DOMException("Aborted", "AbortError"));
+      }, { once: true });
+    });
+
+  try {
+    if (!isGeminiReady(state)) {
+      for (let c = 0; c < totalChunks; c++) {
+        const chunk = indices.slice(c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE);
+        setState(
+          {
+            batchParaJob: {
+              ...state.batchParaJob,
+              currentChunk: c + 1,
+              completed: collected.length,
+            },
+          },
+          { persist: false }
+        );
+        await sleepAbortable(140);
+        for (const idx of chunk) {
+          const before = paras[idx] || "";
+          collected.push({ paraIdx: idx, before, after: before, checked: true });
+        }
+      }
+      setState({ aiBusy: false, batchParaJob: null }, { persist: false });
+      return {
+        ok: true,
+        demo: true,
+        pending: {
+          mode: "polish",
+          promptLabel: `${label} · Demo Mode`,
+          items: collected,
+        },
+      };
+    }
+
+    const resolvedEntities = buildResolvedEntities(state, itemId, data.entities);
+    if (indices.length === 1) {
+      const idx = indices[0];
+      const before = paras[idx] || "";
+      const res = await fetch("/api/translate/polish", {
+        method: "POST",
+        headers: buildApiHeaders(),
+        signal: abortCtrl.signal,
+        body: JSON.stringify({
+          beforeText: before,
+          sourcePara: srcParas[idx] || "",
+          tightness,
+          mood,
+          customInstruction: customInstruction || "",
+          entities: resolvedEntities,
+          model: state.gemini.model,
+        }),
+      });
+      if (!res.ok) throw new Error(await readApiError(res));
+      const result = await res.json();
+      setState({ aiBusy: false, batchParaJob: null }, { persist: false });
+      return {
+        ok: true,
+        demo: false,
+        pending: {
+          mode: "polish",
+          promptLabel: `${label} · ${result.model}`,
+          items: [{ paraIdx: idx, before: result.before || before, after: result.after || before, checked: true }],
+        },
+      };
+    }
+
+    let modelUsed = state.gemini.model;
+    for (let c = 0; c < totalChunks; c++) {
+      const chunk = indices.slice(c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE);
+      setState(
+        {
+          batchParaJob: {
+            ...state.batchParaJob,
+            currentChunk: c + 1,
+            completed: collected.length,
+          },
+        },
+        { persist: false }
+      );
+      const res = await fetch("/api/translate/polish-batch", {
+        method: "POST",
+        headers: buildApiHeaders(),
+        signal: abortCtrl.signal,
+        body: JSON.stringify({
+          items: chunk.map((idx) => ({
+            paraIndex: idx,
+            beforeText: paras[idx] || "",
+            sourcePara: srcParas[idx] || "",
+          })),
+          tightness,
+          mood,
+          customInstruction: customInstruction || "",
+          entities: resolvedEntities,
+          model: state.gemini.model,
+        }),
+      });
+      if (!res.ok) throw new Error(await readApiError(res));
+      const result = await res.json();
+      modelUsed = result.model || modelUsed;
+      for (const r of result.results || []) {
+        collected.push({
+          paraIdx: Number(r.paraIndex),
+          before: r.before ?? paras[r.paraIndex] ?? "",
+          after: r.after ?? paras[r.paraIndex] ?? "",
+          checked: true,
+        });
+      }
+      setState(
+        { batchParaJob: { ...state.batchParaJob, completed: collected.length } },
+        { persist: false }
+      );
+    }
+    setState({ aiBusy: false, batchParaJob: null }, { persist: false });
+    return {
+      ok: true,
+      demo: false,
+      pending: {
+        mode: "polish",
+        promptLabel: `${label} · ${modelUsed}`,
+        items: collected,
+      },
+    };
+  } catch (err) {
+    setState({ aiBusy: false, batchParaJob: null }, { persist: false });
+    if (err?.name === "AbortError") {
+      if (collected.length > 0) {
+        return {
+          ok: true,
+          cancelled: true,
+          pending: {
+            mode: "polish",
+            promptLabel: `${label} (ทำได้ ${collected.length}/${indices.length})`,
+            items: collected,
+          },
+          message: `⏹️ หยุดแล้ว — แสดงผล ${collected.length}/${indices.length} ย่อหน้าที่เสร็จแล้วให้เลือกนำไปใช้ได้`,
+        };
+      }
+      return { ok: false, cancelled: true, message: "⏹️ ยกเลิกการปรับสำนวนแล้ว" };
+    }
+    if (collected.length > 0) {
+      return {
+        ok: true,
+        partialError: true,
+        pending: {
+          mode: "polish",
+          promptLabel: `${label} (ทำได้ ${collected.length}/${indices.length})`,
+          items: collected,
+        },
+        message: `⚠️ หยุดกลางคัน (${err?.message || err}) — เก็บผลลัพธ์ ${collected.length}/${indices.length} ย่อหน้าที่เสร็จแล้วไว้ให้ครับ`,
+      };
+    }
+    return { ok: false, message: `❌ ปรับจูนด้วย Gemini ไม่สำเร็จ: ${err?.message || err}` };
+  } finally {
+    if (activeBatchParaAbort === abortCtrl) activeBatchParaAbort = null;
+  }
+}
+
+export async function runRetranslateParagraphs(itemId, paraIndices, { instruction = "" } = {}) {
+  if (state.aiBusy || state.retranslatingPara || state.batchParaJob?.status === "running") {
+    return { ok: false, message: "⏳ กรุณารอให้งาน AI ปัจจุบันเสร็จก่อนครับ" };
+  }
+  const data = getTranslateItemData(state, itemId);
+  const srcParas = splitParagraphs(data.sourceText);
+  const curFinalParas = splitParagraphs(data.finalText || data.aiRawText || "");
+  const indices = [...new Set((paraIndices || []).map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n < srcParas.length && srcParas[n]?.trim()))].sort((a, b) => a - b);
+  if (indices.length === 0) {
+    return { ok: false, message: "⚠️ ไม่พบข้อความต้นฉบับในย่อหน้าที่เลือก" };
+  }
+
+  const CHUNK_SIZE = 6;
+  const totalChunks = Math.ceil(indices.length / CHUNK_SIZE);
+  const abortCtrl = new AbortController();
+  activeBatchParaAbort = abortCtrl;
+  const collected = [];
+  const collectedMap = new Map();
+
+  setState(
+    {
+      aiBusy: true,
+      batchParaJob: {
+        itemId,
+        mode: "retranslate",
+        status: "running",
+        completed: 0,
+        total: indices.length,
+        currentChunk: 1,
+        totalChunks,
+      },
+    },
+    { persist: false }
+  );
+
+  const sleepAbortable = (ms) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, ms);
+      abortCtrl.signal.addEventListener("abort", () => {
+        clearTimeout(t);
+        reject(new DOMException("Aborted", "AbortError"));
+      }, { once: true });
+    });
+
+  try {
+    if (!isGeminiReady(state)) {
+      const matcher = buildEntityMatcher(data.entities);
+      for (let c = 0; c < totalChunks; c++) {
+        const chunk = indices.slice(c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE);
+        setState(
+          { batchParaJob: { ...state.batchParaJob, currentChunk: c + 1, completed: collected.length } },
+          { persist: false }
+        );
+        await sleepAbortable(140);
+        for (const idx of chunk) {
+          const out = replaceEntitiesSinglePass(srcParas[idx], matcher);
+          collected.push({ paraIdx: idx, before: curFinalParas[idx] || "", after: out, checked: true });
+          collectedMap.set(idx, out);
+        }
+      }
+      setState({ aiBusy: false, batchParaJob: null }, { persist: false });
+      return {
+        ok: true,
+        demo: true,
+        pending: {
+          mode: "retranslate",
+          promptLabel: "แปลใหม่จากต้นฉบับ · Demo Mode",
+          items: collected,
+        },
+      };
+    }
+
+    const meta = findTranslateItemMeta(itemId);
+    const resolvedEntities = buildResolvedEntities(state, itemId, data.entities);
+    const traitCatalog = getTraitCatalogPayload(state);
+    let modelUsed = state.gemini.model;
+
+    for (let c = 0; c < totalChunks; c++) {
+      const chunk = indices.slice(c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE);
+      const firstIdx = chunk[0];
+      const lastIdx = chunk[chunk.length - 1];
+      const prevContext = [firstIdx - 2, firstIdx - 1]
+        .filter((i) => i >= 0)
+        .map((i) => collectedMap.get(i) || curFinalParas[i] || "")
+        .filter(Boolean);
+      const nextSourceHint = (srcParas[lastIdx + 1] || "").slice(0, 160);
+
+      setState(
+        { batchParaJob: { ...state.batchParaJob, currentChunk: c + 1, completed: collected.length } },
+        { persist: false }
+      );
+      const res = await fetch("/api/translate/retranslate-batch", {
+        method: "POST",
+        headers: buildApiHeaders(),
+        signal: abortCtrl.signal,
+        body: JSON.stringify({
+          items: chunk.map((idx) => ({ paraIndex: idx, sourcePara: srcParas[idx] })),
+          language: meta.groupTag || "AUTO",
+          entities: resolvedEntities,
+          dialogues: buildEffectiveDialogues(state, itemId, data.dialogues || []),
+          traitCatalog,
+          prevContext,
+          nextSourceHint,
+          instruction,
+          model: state.gemini.model,
+        }),
+      });
+      if (!res.ok) throw new Error(await readApiError(res));
+      const result = await res.json();
+      modelUsed = result.model || modelUsed;
+      for (const r of result.results || []) {
+        const idx = Number(r.paraIndex);
+        const text = r.text || "";
+        collected.push({ paraIdx: idx, before: curFinalParas[idx] || "", after: text, checked: true });
+        collectedMap.set(idx, text);
+      }
+      setState(
+        { batchParaJob: { ...state.batchParaJob, completed: collected.length } },
+        { persist: false }
+      );
+    }
+
+    setState({ aiBusy: false, batchParaJob: null }, { persist: false });
+    return {
+      ok: true,
+      demo: false,
+      pending: {
+        mode: "retranslate",
+        promptLabel: `แปลใหม่จากต้นฉบับ · ${modelUsed}`,
+        items: collected,
+      },
+    };
+  } catch (err) {
+    setState({ aiBusy: false, batchParaJob: null }, { persist: false });
+    if (err?.name === "AbortError") {
+      if (collected.length > 0) {
+        return {
+          ok: true,
+          cancelled: true,
+          pending: {
+            mode: "retranslate",
+            promptLabel: `แปลใหม่ (ทำได้ ${collected.length}/${indices.length})`,
+            items: collected,
+          },
+          message: `⏹️ หยุดแล้ว — แสดงผล ${collected.length}/${indices.length} ย่อหน้าที่แปลใหม่เสร็จแล้วให้เลือกนำไปใช้ได้`,
+        };
+      }
+      return { ok: false, cancelled: true, message: "⏹️ ยกเลิกการแปลใหม่แล้ว" };
+    }
+    if (collected.length > 0) {
+      return {
+        ok: true,
+        partialError: true,
+        pending: {
+          mode: "retranslate",
+          promptLabel: `แปลใหม่ (ทำได้ ${collected.length}/${indices.length})`,
+          items: collected,
+        },
+        message: `⚠️ หยุดกลางคัน (${err?.message || err}) — เก็บผลลัพธ์ ${collected.length}/${indices.length} ย่อหน้าที่เสร็จแล้วไว้ให้ครับ`,
+      };
+    }
+    return { ok: false, message: `❌ แปลใหม่หลายย่อหน้าไม่สำเร็จ: ${err?.message || err}` };
+  } finally {
+    if (activeBatchParaAbort === abortCtrl) activeBatchParaAbort = null;
   }
 }
 

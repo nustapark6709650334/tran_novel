@@ -12,8 +12,10 @@ from pydantic import BaseModel, Field
 from .gemini_service import (
     GeminiError,
     polish_paragraph,
+    polish_paragraphs_batch,
     resolve_api_key,
     resolve_model,
+    retranslate_paragraphs_batch,
     retranslate_single_paragraph,
     scan_entities_and_dialogues,
     split_paragraphs,
@@ -89,6 +91,38 @@ class PolishRequest(BaseModel):
     mood: int = Field(default=45, ge=0, le=100)
     customInstruction: str = ""
     entities: list[dict[str, Any]] = Field(default_factory=list)
+    model: str | None = None
+
+
+class PolishBatchItem(BaseModel):
+    paraIndex: int = Field(default=0, ge=0)
+    beforeText: str = ""
+    sourcePara: str = ""
+
+
+class PolishBatchRequest(BaseModel):
+    items: list[PolishBatchItem] = Field(default_factory=list)
+    tightness: int = Field(default=55, ge=0, le=100)
+    mood: int = Field(default=45, ge=0, le=100)
+    customInstruction: str = ""
+    entities: list[dict[str, Any]] = Field(default_factory=list)
+    model: str | None = None
+
+
+class RetranslateBatchItem(BaseModel):
+    paraIndex: int = Field(default=0, ge=0)
+    sourcePara: str = ""
+
+
+class RetranslateBatchRequest(BaseModel):
+    items: list[RetranslateBatchItem] = Field(default_factory=list)
+    language: str = "AUTO"
+    entities: list[dict[str, Any]] = Field(default_factory=list)
+    dialogues: list[dict[str, Any]] = Field(default_factory=list)
+    traitCatalog: list[dict[str, Any]] = Field(default_factory=list)
+    prevContext: list[str] = Field(default_factory=list)
+    nextSourceHint: str = ""
+    instruction: str = ""
     model: str | None = None
 
 
@@ -236,6 +270,49 @@ async def api_polish(
             entities=payload.entities,
             api_key=api_key,
             model=payload.model,
+        )
+    except GeminiError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.post("/api/translate/polish-batch")
+async def api_polish_batch(
+    payload: PolishBatchRequest,
+    x_gemini_api_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    api_key = resolve_api_key(x_gemini_api_key)
+    try:
+        return await polish_paragraphs_batch(
+            items=[it.model_dump() for it in payload.items],
+            tightness=payload.tightness,
+            mood=payload.mood,
+            custom_instruction=payload.customInstruction,
+            entities=payload.entities,
+            api_key=api_key,
+            model=payload.model,
+        )
+    except GeminiError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.post("/api/translate/retranslate-batch")
+async def api_retranslate_batch(
+    payload: RetranslateBatchRequest,
+    x_gemini_api_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    api_key = resolve_api_key(x_gemini_api_key)
+    try:
+        return await retranslate_paragraphs_batch(
+            items=[it.model_dump() for it in payload.items],
+            language=payload.language,
+            entities=payload.entities,
+            dialogues=payload.dialogues,
+            api_key=api_key,
+            model=payload.model,
+            trait_catalog=payload.traitCatalog,
+            prev_context=payload.prevContext,
+            next_source_hint=payload.nextSourceHint,
+            instruction=payload.instruction,
         )
     except GeminiError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

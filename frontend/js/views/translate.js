@@ -17,6 +17,10 @@ import {
   importEntitiesToItem,
   deleteEntityTag,
   globalRenameEntity,
+  getTagCommitsForGroup,
+  revertTagCommit,
+  deleteTagCommit,
+  toggleEntityScope,
   setActiveGroupItem,
   addDialogueCard,
   updateDialogueCard,
@@ -30,6 +34,8 @@ import {
   upsertEntityMilestone,
   deleteEntityMilestone,
   getRelationMilestonesForPair,
+  getAllGroupRelationTimelines,
+  getAllGroupCharacterTimelines,
   upsertRelationMilestone,
   deleteRelationMilestone,
   upsertRelationPreset,
@@ -43,17 +49,21 @@ import {
   cancelTranslateStream,
   clearTranslateJob,
   runRetranslateParagraph,
+  runRetranslateParagraphs,
   runPolishParagraph,
+  runPolishParagraphs,
+  cancelBatchParaJob,
   isGeminiReady,
   toggleChapterDoneStatus,
   applyFinalParagraph,
+  applyFinalParagraphsBatch,
   undoFinalText,
   redoFinalText,
   addModeGroup,
   addModeItem,
   restoreFromTrash,
   checkTrashRestoreConflict,
-} from "../store.js?v=16";
+} from "../store.js?v=21";
 import {
   esc,
   escapeRegExp,
@@ -62,7 +72,7 @@ import {
   formatNovelForExport,
   parseTraitTokens,
   formatTraitTokens,
-} from "../utils.js?v=16";
+} from "../utils.js?v=21";
 
 const LAYER_OPTIONS = [
   { id: "source", label: "📄 ต้นฉบับ" },
@@ -102,11 +112,17 @@ let showExportPanel = false;
 let modelMenuOpen = false;
 let tagStudioSearch = "";
 let tagStudioCatFilter = "all";
-let tagStudioTab = "list"; // "list" | "cats"
+let tagStudioTab = "list"; // "list" | "commits" | "cats"
+let tagCommitSourceFilter = "";
 let tagDrawerOpen = false;
 let catFormOpen = false;
 let dlgStudioSearch = "";
-let dlgStudioTab = "cards"; // "cards" | "presets"
+let dlgStudioTab = "cards"; // "cards" | "timeline" | "presets"
+let timelineSubTab = "relations"; // "relations" | "characters"
+let tlRelFormOpen = false;
+let editingTlRelId = "";
+let tlCharFormOpen = false;
+let editingTlCharTarget = null; // { entityId, ownerItemId, milestoneId }
 let editingDlgId = "";
 let editingRelPresetId = "";
 let editingStylePresetId = "";
@@ -165,10 +181,61 @@ function renderToastBanner(state) {
         : "";
   return `<div class="inline-toast ok"><span>${esc(toastMsg)}</span>${actionBtn}</div>`;
 }
-let polishPending = null; // { paraIdx, before, after, promptLabel }
+const POLISH_PRESETS = [
+  { id: "smooth", icon: "🌸", label: "สละสลวยขึ้น", prompt: "เกลาสำนวนให้สละสลวย อ่านลื่นไหล เป็นธรรมชาติแบบนิยายไทย" },
+  { id: "concise", icon: "✂️", label: "กระชับตัดคำซ้ำ", prompt: "กระชับประโยค ตัดคำซ้ำและคำฟุ่มเฟือย" },
+  { id: "lively_dlg", icon: "💬", label: "บทพูดมีชีวิตชีวา", prompt: "ปรับบทพูดให้มีจังหวะเป็นธรรมชาติ มีชีวิตชีวาสมบุคลิกตัวละคร" },
+  { id: "intense", icon: "🔥", label: "เข้มข้นกดดัน", prompt: "เพิ่มความเข้มข้น กดดัน และน้ำหนักอารมณ์ของฉาก" },
+  { id: "sensory", icon: "🎨", label: "ภาพพจน์ชัดขึ้น", prompt: "เสริมภาพพจน์และสัมผัสให้เห็นบรรยากาศชัดเจนขึ้น" },
+  { id: "soft", icon: "🌙", label: "อ่อนโยนละมุน", prompt: "ปรับน้ำเสียงให้นุ่มนวล อบอุ่น ละมุนละไมขึ้น" },
+];
+
+const selectedParas = new Set();
+let lastSelectedParaAnchor = null;
+const selectedPolishPresets = new Set();
+let polishPending = null; // { mode: "polish" | "retranslate", promptLabel, items: [{ paraIdx, before, after, checked }] }
 let polishTight = 50;
 let polishMood = 50;
 let polishCustom = "";
+
+function formatParaIndices(indices) {
+  const sorted = [...new Set((indices || []).map(Number).filter((n) => Number.isInteger(n) && n >= 0))].sort((a, b) => a - b);
+  if (sorted.length === 0) return "—";
+  if (sorted.length === 1) return `¶${sorted[0] + 1}`;
+  const ranges = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let i = 1; i <= sorted.length; i++) {
+    const cur = sorted[i];
+    if (cur === prev + 1) {
+      prev = cur;
+      continue;
+    }
+    ranges.push(start === prev ? `¶${start + 1}` : `¶${start + 1}–¶${prev + 1}`);
+    start = cur;
+    prev = cur;
+  }
+  return `${ranges.join(", ")} (${sorted.length} ย่อหน้า)`;
+}
+
+function getSelectedTargetIndices(state, totalCount) {
+  const maxIdx = Math.max(0, totalCount - 1);
+  const validSel = [...selectedParas]
+    .filter((n) => Number.isInteger(n) && n >= 0 && n < totalCount)
+    .sort((a, b) => a - b);
+  if (validSel.length > 0) return validSel;
+  return [Math.min(state.translateState.activeParaIdx || 0, maxIdx)];
+}
+
+function buildCombinedPolishInstruction() {
+  const parts = [];
+  for (const p of POLISH_PRESETS) {
+    if (selectedPolishPresets.has(p.id)) parts.push(p.prompt);
+  }
+  const extra = (polishCustom || "").trim();
+  if (extra) parts.push(extra);
+  return parts.join(" · ");
+}
 let initializedForContainer = null;
 let latestContext = null;
 let lastRenderedItemId = null;
@@ -676,6 +743,9 @@ function renderUnifiedActionBar(state, itemData) {
           <button type="button" class="mini-text-btn" data-open-dlg-studio="1" title="เปิดหน้าจัดการคู่สนทนา & สรรพนามเต็มจอ">
             💬 คู่สนทนา (${dlgCount})
           </button>
+          <button type="button" class="mini-text-btn" data-open-timeline-studio="1" title="เปิดหน้าไทม์ไลน์ความสัมพันธ์และพัฒนาการตัวละครทั้งเรื่อง">
+            📈 ไทม์ไลน์
+          </button>
         `
             : ""
         }
@@ -707,10 +777,18 @@ function renderUnifiedActionBar(state, itemData) {
         }
         ${
           activeStep === 4
-            ? `
-          <button type="button" class="mini-text-btn ${showPolishBar ? "active-toggle" : ""}" data-toggle-polish="1">✨ ${showPolishBar ? "ซ่อน" : "เปิด"} AI Polish Bar</button>
+            ? (() => {
+                const maxParas = Math.max(
+                  splitParagraphs(itemData.sourceText).length,
+                  splitParagraphs(itemData.finalText || itemData.aiRawText).length,
+                  1
+                );
+                const validSelCount = [...selectedParas].filter((n) => n >= 0 && n < maxParas).length;
+                return `
+          <button type="button" class="mini-text-btn ${showPolishBar ? "active-toggle" : ""}" data-toggle-polish="1">✨ ${showPolishBar ? "ซ่อน" : "เปิด"} AI Polish Bar${!showPolishBar && validSelCount > 0 ? ` (${validSelCount})` : ""}</button>
           <button type="button" class="mini-text-btn ${isDone ? "active-toggle" : ""}" data-toggle-chapter-done="1" title="สลับสถานะตอนระหว่าง ร่าง / เสร็จแล้ว">${isDone ? "✅ เสร็จแล้ว" : "☑️ ทำเครื่องหมายว่าเสร็จ"}</button>
-        `
+        `;
+              })()
             : ""
         }
         ${
@@ -909,15 +987,20 @@ function renderParagraphWorkspace(state, itemData, { editableSource = false, edi
       const rText = rightParas[idx] || "";
       const isAct = idx === activeIdx;
       const isLast = idx === maxLen - 1;
+      const isMultiSel = allowRetranslate && selectedParas.has(idx);
       const isThisRetrans = retransState && retransState.itemId === itemId && retransState.paraIdx === idx;
       const hasSrc = Boolean(srcParas[idx]);
       return `
-        <div class="para-row split-windows center-rail-grid ${isAct ? "active" : ""} ${isLast ? "is-last" : ""}" data-para="${idx}">
+        <div class="para-row split-windows center-rail-grid ${isAct ? "active" : ""} ${isMultiSel ? "is-multi-selected" : ""} ${isLast ? "is-last" : ""}" data-para="${idx}">
           <div class="para-cell pane-left">
             ${renderCellContent(ts.leftLayer, lText, tagCtx, idx, editableSource || (editableFinal && ts.leftLayer === "final"))}
           </div>
           <div class="para-center-rail">
-            <span class="para-num">¶${idx + 1}</span>
+            ${
+              allowRetranslate
+                ? `<button type="button" class="para-num para-select-btn ${isMultiSel ? "is-selected" : ""}" data-select-para="${idx}" aria-pressed="${isMultiSel}" title="คลิกเลือก/ยกเลิก ¶${idx + 1} · Shift+คลิก เลือกเป็นช่วง">${isMultiSel ? `✓ ¶${idx + 1}` : `¶${idx + 1}`}</button>`
+                : `<span class="para-num">¶${idx + 1}</span>`
+            }
             ${
               allowRetranslate && hasSrc
                 ? `<button type="button" class="para-retrans-btn ${isThisRetrans ? "is-busy" : ""}" data-retrans-para="${idx}" title="แปลใหม่เฉพาะย่อหน้า ¶${idx + 1} จากต้นฉบับ" aria-label="แปลใหม่ย่อหน้า ¶${idx + 1}" ${isRetransBusy ? "disabled" : ""}>${isThisRetrans ? "⏳" : "🔄"}</button>`
@@ -982,12 +1065,17 @@ function renderParagraphWorkspace(state, itemData, { editableSource = false, edi
   const rows = Array.from({ length: count }, (_, idx) => {
     const text = singleParas[idx] || "";
     const isAct = idx === activeIdx;
+    const isMultiSel = allowRetranslate && selectedParas.has(idx);
     const isThisRetrans = retransState && retransState.itemId === itemId && retransState.paraIdx === idx;
     const hasSrc = Boolean(srcParas[idx]);
     return `
-      <div class="para-row single ${isAct ? "active" : ""}" data-para="${idx}">
+      <div class="para-row single ${isAct ? "active" : ""} ${isMultiSel ? "is-multi-selected" : ""}" data-para="${idx}">
         <div class="para-num-col">
-          <div class="para-num">¶${idx + 1}</div>
+          ${
+            allowRetranslate
+              ? `<button type="button" class="para-num para-select-btn ${isMultiSel ? "is-selected" : ""}" data-select-para="${idx}" aria-pressed="${isMultiSel}" title="คลิกเลือก/ยกเลิก ¶${idx + 1} · Shift+คลิก เลือกเป็นช่วง">${isMultiSel ? `✓ ¶${idx + 1}` : `¶${idx + 1}`}</button>`
+              : `<div class="para-num">¶${idx + 1}</div>`
+          }
           ${allowLayerSwitch ? `<button type="button" class="para-swap-inline" data-para-swap="${idx}" title="${esc(swapHint)}" aria-label="${esc(swapHint)}">⇄</button>` : ""}
           ${
             allowRetranslate && hasSrc
@@ -1026,20 +1114,149 @@ function renderParagraphWorkspace(state, itemData, { editableSource = false, edi
   `;
 }
 
-function renderPolishPanel(state, itemData) {
+function renderBatchParaProgress(state, itemId) {
+  const job = state.batchParaJob;
+  if (!job || job.itemId !== itemId || job.status !== "running") return "";
+  const pct = job.total > 0 ? Math.min(100, Math.round((job.completed / job.total) * 100)) : 0;
+  const label = job.mode === "retranslate" ? "แปลใหม่" : "เกลาสำนวน";
+  return `
+    <div class="batch-para-progress">
+      <div class="progress-head">
+        <div class="progress-title-row">
+          <span>⏳ กำลัง${label} ชุด <strong>${job.currentChunk}/${job.totalChunks}</strong></span>
+          <span class="chip accent">${job.completed}/${job.total} ย่อหน้า (${pct}%)</span>
+        </div>
+        <button type="button" class="mini-text-btn danger-text" data-cancel-batch-para="1">⏹️ ยกเลิก</button>
+      </div>
+      <div class="progress-bar-track">
+        <div class="progress-bar-fill" style="width:${pct}%"></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderPolishDiffPreview(pending) {
+  if (!pending || !Array.isArray(pending.items) || pending.items.length === 0) return "";
+  const items = pending.items;
+  const checkedCount = items.filter((it) => it.checked).length;
+  const isRetrans = pending.mode === "retranslate";
+  const afterTitle = isRetrans ? "ฉบับแปลใหม่" : "หลัง AI ปรับให้";
+
+  if (items.length === 1) {
+    const it = items[0];
+    return `
+      <div class="diff-preview">
+        <div class="diff-col before">
+          <strong>ก่อนแก้ (¶${it.paraIdx + 1})</strong>
+          <p>${esc(it.before)}</p>
+        </div>
+        <div class="diff-col after">
+          <strong>${afterTitle} (${esc(pending.promptLabel)})</strong>
+          <p>${esc(it.after)}</p>
+        </div>
+      </div>
+      <div class="btn-row end">
+        <button type="button" class="btn ghost" data-cancel-polish="1">ยกเลิก</button>
+        <button type="button" class="btn primary" data-accept-polish="1">✓ ใช้ฉบับนี้กับย่อหน้า ¶${it.paraIdx + 1}</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="diff-batch-wrap">
+      <div class="diff-batch-head">
+        <div>
+          <strong>📋 ผลลัพธ์${isRetrans ? "แปลใหม่" : "เกลาสำนวน"} (${checkedCount}/${items.length} ย่อหน้าที่เลือก)</strong>
+          <small class="muted-hint" style="display:block;">${esc(pending.promptLabel)}</small>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="mini-text-btn" data-diff-check-all="1">ติ๊กทั้งหมด</button>
+          <button type="button" class="mini-text-btn" data-diff-check-all="0">เอาออกทั้งหมด</button>
+        </div>
+      </div>
+      <div class="diff-batch-list">
+        ${items
+          .map((it, i) => {
+            const changed = String(it.before || "").trim() !== String(it.after || "").trim();
+            return `
+              <div class="diff-batch-item ${it.checked ? "" : "is-unchecked"}">
+                <label class="diff-item-check">
+                  <input type="checkbox" data-diff-toggle="${i}" ${it.checked ? "checked" : ""} />
+                  <strong>¶${it.paraIdx + 1}</strong>
+                  <span class="chip ${changed ? "ok" : ""}">${changed ? "มีการปรับ" : "เหมือนเดิม"}</span>
+                </label>
+                <div class="diff-preview">
+                  <div class="diff-col before">
+                    <strong>ก่อนแก้</strong>
+                    <p>${esc(it.before || "(ว่าง)")}</p>
+                  </div>
+                  <div class="diff-col after">
+                    <strong>${afterTitle}</strong>
+                    <p>${esc(it.after)}</p>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+      <div class="btn-row end">
+        <button type="button" class="btn ghost" data-cancel-polish="1">ยกเลิก</button>
+        <button type="button" class="btn primary" data-accept-polish="1" ${checkedCount === 0 ? "disabled" : ""}>✓ นำไปใช้ (${checkedCount} ย่อหน้า · Undo 1 ทีคืนทั้งชุด)</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderMultiSelectBar(state, itemId, activeStep, itemData) {
+  if (selectedParas.size === 0) return "";
+  if (activeStep === 4 && showPolishBar) return "";
+  const totalCount = Math.max(
+    splitParagraphs(itemData.sourceText).length,
+    splitParagraphs(itemData.finalText || itemData.aiRawText).length,
+    1
+  );
+  const selList = [...selectedParas].filter((n) => n >= 0 && n < totalCount).sort((a, b) => a - b);
+  if (selList.length === 0) return "";
+  const isBusy = Boolean(state.aiBusy || state.retranslatingPara);
+  return `
+    <div class="multi-select-bar">
+      <div class="btn-row" style="flex-wrap:wrap;gap:6px;">
+        <span class="chip accent">✓ เลือกแล้ว ${formatParaIndices(selList)}</span>
+        <small class="muted-hint">Shift+คลิกเลข ¶ เพื่อเลือกเป็นช่วง</small>
+      </div>
+      <div class="btn-row" style="flex-wrap:wrap;gap:6px;">
+        ${activeStep === 4 ? `<button type="button" class="btn primary mini-submit" data-toggle-polish="1">✨ เปิด AI Polish Bar</button>` : ""}
+        <button type="button" class="btn mini-submit" data-retrans-selected="1" ${isBusy ? "disabled" : ""}>🔄 แปลใหม่ (${selList.length} ย่อหน้า)</button>
+        <button type="button" class="mini-text-btn" data-clear-para-select="1">✕ ล้างที่เลือก</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderPolishPanel(state, itemData, itemId = "") {
   const paras = splitParagraphs(itemData.finalText || itemData.aiRawText);
-  const activeIdx = Math.min(state.translateState.activeParaIdx || 0, Math.max(paras.length - 1, 0));
+  const srcParas = splitParagraphs(itemData.sourceText);
+  const totalCount = Math.max(paras.length, srcParas.length, 1);
+  const targetIndices = getSelectedTargetIndices(state, totalCount);
+  const targetLabel = formatParaIndices(targetIndices);
   const canUndo = (itemData.history || []).length > 0;
   const canRedo = (itemData.redoStack || []).length > 0;
+  const isBusy = Boolean(state.aiBusy || state.retranslatingPara);
+  const isBatchRunning = state.batchParaJob?.itemId === itemId && state.batchParaJob.status === "running";
+  const singleRetransBusy = targetIndices.length === 1 && state.retranslatingPara?.paraIdx === targetIndices[0];
+  const selCount = [...selectedParas].filter((n) => n >= 0 && n < totalCount).length;
 
   return `
     <div class="card polish-bar">
       <div class="card-head-row">
         <div>
-          <h3>✨ AI Polish Bar — จูนสไตล์ย่อหน้า <code>¶${activeIdx + 1}</code></h3>
-          <p class="card-sub">คลิกเลือกย่อหน้าด้านล่าง แล้วปรับสไลเดอร์หรือพิมพ์คำสั่งเพื่อเกลาสำนวน (กด Undo/Redo ย้อนได้)</p>
+          <h3>✨ AI Polish Bar — จูนสไตล์ <code>${esc(targetLabel)}</code></h3>
+          <p class="card-sub">คลิกเลข <strong>¶</strong> เพื่อเลือกหลายย่อหน้า · <strong>Shift+คลิก</strong> เลือกเป็นช่วง · กด Undo 1 ทีคืนทั้งชุด</p>
         </div>
-        <div class="btn-row">
+        <div class="btn-row" style="flex-wrap:wrap;">
+          <button type="button" class="mini-text-btn" data-select-next5="1" title="เลือก 5 ย่อหน้าต่อเนื่องจากตำแหน่งปัจจุบัน">+ เลือก 5 ย่อหน้า</button>
+          ${selCount > 0 ? `<button type="button" class="mini-text-btn" data-clear-para-select="1">✕ ล้างที่เลือก (${selCount})</button>` : ""}
           <button type="button" class="btn" data-undo-final="1" ${canUndo ? "" : "disabled"}>↩ Undo (${(itemData.history || []).length})</button>
           <button type="button" class="btn" data-redo-final="1" ${canRedo ? "" : "disabled"}>↪ Redo (${(itemData.redoStack || []).length})</button>
           <button type="button" class="mini-text-btn" data-toggle-polish="1" aria-label="ปิดแผงจูนสไตล์">✕</button>
@@ -1057,39 +1274,21 @@ function renderPolishPanel(state, itemData) {
         </label>
       </div>
 
-      <div class="btn-row">
-        <button type="button" class="mini-text-btn" data-polish-preset="สละสลวยขึ้นอีกนิด">🌸 สละสลวยขึ้นอีกนิด</button>
-        <button type="button" class="mini-text-btn" data-polish-preset="กระชับตัดคำซ้ำ">✂️ กระชับตัดคำซ้ำ</button>
-        <button type="button" class="mini-text-btn" data-polish-preset="บทพูดกวน/มีชีวิตชีวาขึ้น">💬 บทพูดมีชีวิตชีวา</button>
-        <button type="button" class="mini-text-btn" data-polish-preset="เข้มข้นกดดันขึ้น">🔥 เข้มข้นกดดัน</button>
+      <div class="btn-row" style="flex-wrap:wrap;gap:6px;" role="group" aria-label="เลือกผสมสไตล์การเกลาสำนวนได้หลายอัน">
+        ${POLISH_PRESETS.map((p) => {
+          const isOn = selectedPolishPresets.has(p.id);
+          return `<button type="button" class="polish-chip-btn ${isOn ? "active" : ""}" data-polish-preset="${esc(p.id)}" aria-pressed="${isOn}">${isOn ? "✓ " : ""}${p.icon} ${esc(p.label)}</button>`;
+        }).join("")}
       </div>
 
       <div class="form-row-polish">
-        <input id="polishCustomInput" type="text" class="input" placeholder="สั่งปรับเพิ่มอิสระ เช่น ใช้สไตล์ A แต่เพิ่มจังหวะอารมณ์ตอนท้าย..." value="${esc(polishCustom)}" />
-        <button type="button" class="btn" data-retrans-para="${activeIdx}" ${state.aiBusy || state.retranslatingPara ? "disabled" : ""} title="แปลย่อหน้านี้ใหม่จากต้นฉบับโดยใช้ Tag + Core/Hat ปัจจุบัน">${state.retranslatingPara?.paraIdx === activeIdx ? "⏳ กำลังแปลใหม่..." : `🔄 แปลใหม่ ¶${activeIdx + 1}`}</button>
-        <button type="button" class="btn primary" data-run-polish="1" ${state.aiBusy || state.retranslatingPara ? "disabled" : ""}>${state.aiBusy ? "⏳ กำลังปรับจูน..." : `✨ สั่ง AI ปรับย่อหน้า ¶${activeIdx + 1}`}</button>
+        <input id="polishCustomInput" type="text" class="input" placeholder="สั่งปรับเพิ่มอิสระ เช่น เพิ่มจังหวะอารมณ์ตอนท้าย (ผสมกับชิปด้านบนได้)..." value="${esc(polishCustom)}" />
+        <button type="button" class="btn" data-retrans-selected="1" ${isBusy ? "disabled" : ""} title="แปลย่อหน้าที่เลือกใหม่จากต้นฉบับโดยใช้ Tag + Core/Hat ปัจจุบัน">${singleRetransBusy ? "⏳ กำลังแปลใหม่..." : targetIndices.length > 1 ? `🔄 แปลใหม่ ${targetIndices.length} ย่อหน้า` : `🔄 แปลใหม่ ¶${targetIndices[0] + 1}`}</button>
+        <button type="button" class="btn primary" data-run-polish="1" ${isBusy ? "disabled" : ""}>${isBatchRunning ? "⏳ กำลังประมวลผล..." : targetIndices.length > 1 ? `✨ สั่ง AI ปรับ ${targetIndices.length} ย่อหน้า` : `✨ สั่ง AI ปรับย่อหน้า ¶${targetIndices[0] + 1}`}</button>
       </div>
 
-      ${
-        polishPending
-          ? `
-        <div class="diff-preview">
-          <div class="diff-col before">
-            <strong>ก่อนแก้ (¶${polishPending.paraIdx + 1})</strong>
-            <p>${esc(polishPending.before)}</p>
-          </div>
-          <div class="diff-col after">
-            <strong>หลัง AI ปรับให้ (${esc(polishPending.promptLabel)})</strong>
-            <p>${esc(polishPending.after)}</p>
-          </div>
-        </div>
-        <div class="btn-row end">
-          <button type="button" class="btn ghost" data-cancel-polish="1">ยกเลิก</button>
-          <button type="button" class="btn primary" data-accept-polish="1">✓ ใช้ฉบับนี้กับย่อหน้า ¶${polishPending.paraIdx + 1}</button>
-        </div>
-      `
-          : ""
-      }
+      ${isBatchRunning ? renderBatchParaProgress(state, itemId) : ""}
+      ${renderPolishDiffPreview(polishPending)}
     </div>
   `;
 }
@@ -1301,13 +1500,81 @@ function renderTagStudioPage(state, itemId, itemData) {
     })
     .join("");
 
+  const commitAllData = getTagCommitsForGroup(state, itemId, {});
+  const filteredCommitData = getTagCommitsForGroup(state, itemId, {
+    sourceFilter: tagCommitSourceFilter,
+    categoryFilter: tagStudioCatFilter,
+    search: tagStudioSearch,
+  });
+
+  const formatCommitTime = (ts) => {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    const diffMin = Math.floor((Date.now() - n) / 60000);
+    if (diffMin < 1) return "เมื่อสักครู่";
+    if (diffMin < 60) return `${diffMin} นาทีที่แล้ว`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr} ชม.ที่แล้ว`;
+    try {
+      return new Date(n).toLocaleString("th-TH", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+    } catch {
+      return "";
+    }
+  };
+
+  const getTagCommitActionMeta = (action) => {
+    switch (action) {
+      case "create": return { label: "🌱 เพิ่มใหม่", cls: "is-create" };
+      case "rename": return { label: "🔁 ทั้งเรื่อง", cls: "is-rename" };
+      case "milestone": return { label: "📈 พัฒนาการ", cls: "is-milestone" };
+      case "ai_scan": return { label: "⚡ AI สแกน", cls: "is-scan" };
+      case "import": return { label: "📥 Import", cls: "is-import" };
+      case "delete": return { label: "🗑️ ลบ", cls: "is-delete" };
+      case "restore": return { label: "♻️ กู้คืน", cls: "is-restore" };
+      case "revert": return { label: "↩️ ย้อนค่า", cls: "is-revert" };
+      default: return { label: "✏️ แก้ไข", cls: "is-update" };
+    }
+  };
+
+  const renderCommitRowHtml = (c, { compact = false } = {}) => {
+    const meta = getTagCommitActionMeta(c.action);
+    const cat = catMap[c.categoryId] || cats[0];
+    const timeLabel = formatCommitTime(c.timestamp);
+    const canRevert = Boolean(c.beforeSnapshot);
+    return `
+      <div class="tag-commit-row ${compact ? "is-compact" : ""}">
+        <div class="tag-commit-main">
+          <div class="tag-commit-top">
+            <span class="tag-commit-badge ${meta.cls}">${meta.label}</span>
+            <span class="studio-cat-chip" style="--tag-color:${esc(cat.color)}">${esc(cat.emoji)} ${esc(c.source)}${c.target ? ` → ${esc(c.target)}` : ""}</span>
+            ${renderCommitRefBtn(c)}
+            ${timeLabel ? `<small class="muted-hint">${esc(timeLabel)}</small>` : ""}
+          </div>
+          ${c.summary ? `<div class="tag-commit-summary">${esc(c.summary)}</div>` : ""}
+          ${
+            Array.isArray(c.diffs) && c.diffs.length > 0
+              ? `<div class="tag-commit-diffs">${c.diffs.map((d) => `<span class="tag-diff-chip"><strong>${esc(d.field)}:</strong> ${esc(d.text)}</span>`).join("")}</div>`
+              : ""
+          }
+          ${c.traitDelta || c.skillDelta ? `<div class="milestone-row-deltas">${c.traitDelta ? renderTraitPillsPreview(c.traitDelta, "trait") : ""}${c.skillDelta ? renderTraitPillsPreview(c.skillDelta, "skill") : ""}</div>` : ""}
+        </div>
+        <div class="entity-row-actions">
+          ${canRevert ? `<button type="button" class="mini-text-btn" data-revert-tag-commit="${esc(c.id)}" title="ย้อนค่าของ Tag นี้กลับไปก่อนการแก้ไขรอบนี้">↩️ ย้อนค่า</button>` : ""}
+          ${!compact ? `<button type="button" class="mini-text-btn danger-text" data-del-tag-commit="${esc(c.id)}" title="ลบรายการประวัตินี้">✕</button>` : ""}
+        </div>
+      </div>
+    `;
+  };
+
   const tableRows =
     filtered.length === 0
       ? `<div class="chapter-empty" style="padding:24px;">ไม่พบคำเฉพาะที่ตรงกับเงื่อนไข</div>`
       : filtered
           .map((e) => {
             const cat = catMap[e.categoryId] || cats[0];
-            const scopeLabel = e.scope === "group" ? "🌐 ทั้งกลุ่ม" : "📄 เฉพาะตอนนี้";
+            const isGroupScope = e.scope === "group";
+            const scopeLabel = isGroupScope ? "🌐 ทั้งกลุ่ม" : "📄 เฉพาะตอนนี้";
+            const commitCount = commitAllData.countsBySource.get(String(e.source || "").trim().toLowerCase()) || 0;
             const charResolved = e.categoryId === "char" ? resolveCharacterAtChapter(state, itemId, e) : null;
             const totalMs = charResolved?.allMilestones?.length || 0;
             const activeMs = charResolved?.activeMilestones?.length || 0;
@@ -1336,6 +1603,7 @@ function renderTagStudioPage(state, itemId, itemData) {
                     ${e.categoryId === "char" && e.gender && e.gender !== "ไม่ระบุ" ? `<span class="chip">${esc(e.gender)}</span>` : ""}
                     ${pronParts.length ? `<span class="chip">🗣️ ${esc(pronParts.join(" · "))}</span>` : ""}
                     ${activeMs > 0 ? `<span class="chip ok">📈 พัฒนาแล้ว (${activeMs}/${totalMs})</span>` : totalMs > 0 ? `<span class="chip">📈 ตอนหน้า (${totalMs})</span>` : ""}
+                    ${commitCount > 0 ? `<button type="button" class="chip chip-btn" data-view-tag-commits="${esc(e.source)}" title="ดูประวัติ Commit ของ ${esc(e.source)}">📜 ${commitCount}</button>` : ""}
                     ${e.caseSensitive ? `<span class="chip warn">Aa</span>` : ""}
                   </div>
                   ${subParts.length ? `<div class="studio-row-sub">${subParts.map((s) => `<span>${esc(s)}</span>`).join(" · ")}</div>` : ""}
@@ -1346,7 +1614,7 @@ function renderTagStudioPage(state, itemId, itemData) {
                   }
                 </div>
                 <div class="studio-row-right">
-                  <span class="chip">${scopeLabel}</span>
+                  <button type="button" class="chip chip-btn ${isGroupScope ? "ok" : ""}" data-toggle-entity-scope="${esc(e.id)}" title="${isGroupScope ? "กำลังใช้ทั้งเรื่อง — คลิกเพื่อเปลี่ยนเป็นเฉพาะตอนนี้" : "กำลังใช้เฉพาะตอนนี้ — คลิกเพื่อขยายใช้ทั้งเรื่อง"}">${scopeLabel}</button>
                   <div class="entity-row-actions">
                     <button type="button" class="mini-text-btn" data-edit-entity="${esc(e.id)}">✏️ แก้ไข</button>
                     <button type="button" class="mini-text-btn" data-global-rename="${esc(e.id)}" title="อัปเดตคำแปลไทยนี้ให้ตรงกันทุกตอนในกลุ่ม">🔁</button>
@@ -1357,6 +1625,36 @@ function renderTagStudioPage(state, itemId, itemData) {
             `;
           })
           .join("");
+
+  const commitsPanelHtml = `
+    <div class="tag-filter-bar">
+      <button type="button" class="trash-filter-btn ${tagStudioCatFilter === "all" ? "active" : ""}" data-filter-cat="all">ทั้งหมด (${commitAllData.totalCount})</button>
+      ${cats
+        .map((c) => {
+          const cnt = commitAllData.commits.filter((cm) => cm.categoryId === c.id).length;
+          return `<button type="button" class="trash-filter-btn ${tagStudioCatFilter === c.id ? "active" : ""}" data-filter-cat="${esc(c.id)}">${esc(c.emoji)} ${esc(c.label)} (${cnt})</button>`;
+        })
+        .join("")}
+      ${
+        tagCommitSourceFilter
+          ? `<button type="button" class="chip chip-btn ok" data-clear-tag-commit-source="1" title="ล้างตัวกรองคำเฉพาะ">กรองเฉพาะ: ${esc(tagCommitSourceFilter)} ✕</button>`
+          : ""
+      }
+    </div>
+    <section class="card stack-col">
+      <div class="card-head-row">
+        <div>
+          <h3>📜 ประวัติ Commit ของ Tag ทั้งเรื่อง (${filteredCommitData.commits.length} / ${commitAllData.totalCount})</h3>
+          <p class="card-sub">บันทึกเฉพาะเมื่อมีการเปลี่ยนแปลงจริง (เก็บล่าสุด 200 รายการต่อเรื่อง) · กด <strong>📍 ตอน · ¶N</strong> เพื่อกระโดดดูจุดอ้างอิง หรือ <strong>↩️ ย้อนค่า</strong> เพื่อคืนค่าก่อนแก้ได้ทันที</p>
+        </div>
+      </div>
+      ${
+        filteredCommitData.commits.length === 0
+          ? `<div class="chapter-empty" style="padding:24px;">ยังไม่มีประวัติ Commit ที่ตรงกับเงื่อนไข — เมื่อเพิ่ม/แก้ไข/ลบ Tag ระบบจะบันทึก log ให้อัตโนมัติครับ</div>`
+          : `<div class="tag-commit-list">${filteredCommitData.commits.map((c) => renderCommitRowHtml(c)).join("")}</div>`
+      }
+    </section>
+  `;
 
   const groupOrder = getGroupOrderedItems(state, itemId);
   const currentChapterCode = groupOrder.items.find((it) => it.id === itemId)?.code || itemId;
@@ -1472,8 +1770,8 @@ function renderTagStudioPage(state, itemId, itemData) {
                 <div class="field-compact">
                   <label for="entScope">ขอบเขตการใช้งาน</label>
                   <select id="entScope" class="select">
-                    <option value="chapter" ${editing?.scope !== "group" ? "selected" : ""}>📄 เฉพาะตอนนี้</option>
-                    <option value="group" ${editing?.scope === "group" ? "selected" : ""}>🌐 ใช้ทั้งกลุ่ม (อัปเดตทุกตอน)</option>
+                    <option value="group" ${(editing ? editing.scope === "group" : true) ? "selected" : ""}>🌐 ใช้ทั้งกลุ่ม (อัปเดตทุกตอน)</option>
+                    <option value="chapter" ${editing && editing.scope === "chapter" ? "selected" : ""}>📄 เฉพาะตอนนี้</option>
                   </select>
                 </div>
               </div>
@@ -1492,9 +1790,16 @@ function renderTagStudioPage(state, itemId, itemData) {
                     </select>
                   </div>
                   <div class="field-compact">
-                    <label>แก่นนิสัยตั้งต้น (+มี / -ห้ามมี)</label>
-                    ${renderTraitMixer({ mixerKey: "tag_def_style", inputId: "entDefaultStyle", value: editing?.defaultStyle || "", placeholder: "พิมพ์ +สุขุม หรือ -พูดหยาบ...", mode: "trait" })}
-                    <small class="field-hint-mini">พิมพ์คำเดี่ยวต่อเนื่อง · กด Enter ใส่ป้าย · คลิกสลับ + / −</small>
+                    <label>${editing && groupOrder.currentIndex > 0 ? `แก่นนิสัย ณ ${esc(currentChapterCode)} (+มี / -ห้ามมี)` : "แก่นนิสัยตั้งต้น (+มี / -ห้ามมี)"}</label>
+                    ${renderTraitMixer({ mixerKey: "tag_def_style", inputId: "entDefaultStyle", value: editing ? editingResolved?.formattedStyle || editing.defaultStyle || "" : "", placeholder: "พิมพ์ +สุขุม หรือ -พูดหยาบ...", mode: "trait" })}
+                    ${
+                      editing && editing.categoryId === "char" && groupOrder.currentIndex > 0
+                        ? `<div class="git-commit-hint">
+                            <small>🔀 แก้นิสัยใน ${esc(currentChapterCode)} = บันทึกจุดเปลี่ยนตั้งแต่ตอนนี้เป็นต้นไป (ไม่กระทบตอนก่อนหน้า)</small>
+                            <label class="git-amend-chk"><input id="entAmendBase" type="checkbox" /> แก้ทับแก่นตั้งต้นตั้งแต่ตอนแรกแทน</label>
+                          </div>`
+                        : `<small class="field-hint-mini">พิมพ์คำเดี่ยวต่อเนื่อง · กด Enter ใส่ป้าย · คลิกสลับ + / −</small>`
+                    }
                   </div>
                 </div>
               </div>
@@ -1563,6 +1868,7 @@ function renderTagStudioPage(state, itemId, itemData) {
                                               ${m.skillDelta ? renderTraitPillsPreview(m.skillDelta, "skill") : ""}
                                             </div>
                                             ${m.trigger ? `<small class="milestone-trigger">เหตุกระตุ้น/บริบท: ${esc(m.trigger)}</small>` : ""}
+                                    ${m.autoGit ? `<div class="addon-diff-line">${renderCommitRefBtn(m)}</div>` : ""}
                                           </div>
                                           <div class="entity-row-actions">
                                             <button type="button" class="mini-text-btn" data-edit-milestone="${esc(m.id)}">แก้</button>
@@ -1634,6 +1940,25 @@ function renderTagStudioPage(state, itemId, itemData) {
                   </label>
                 </div>
               </details>
+              ${
+                editing
+                  ? (() => {
+                      const entCommits = getTagCommitsForGroup(state, itemId, { sourceFilter: editing.source }).commits;
+                      return `
+                        <details class="drawer-adv-details">
+                          <summary>▸ 📜 ประวัติ Commit ของคำนี้ <span class="chip">${entCommits.length}</span></summary>
+                          <div class="drawer-adv-body stack-col">
+                            ${
+                              entCommits.length === 0
+                                ? `<small class="muted-hint">ยังไม่มีประวัติการแก้ไขสำหรับ "${esc(editing.source)}"</small>`
+                                : `<div class="tag-commit-list">${entCommits.slice(0, 12).map((c) => renderCommitRowHtml(c, { compact: true })).join("")}</div>`
+                            }
+                          </div>
+                        </details>
+                      `;
+                    })()
+                  : ""
+              }
             </div>
             <div class="tag-drawer-foot">
               <button type="button" class="btn ghost" data-close-tag-drawer="1">ยกเลิก</button>
@@ -1651,13 +1976,14 @@ function renderTagStudioPage(state, itemId, itemData) {
     <div class="tag-studio-bar">
       <div class="btn-row" style="flex-wrap:wrap;gap:8px;">
         <button type="button" class="btn" data-close-tag-studio="1">← กลับหน้าแปล</button>
-        <div class="provider-switch compare-switch" role="tablist" aria-label="สลับมุมมองรายการคำเฉพาะและหมวด">
+        <div class="provider-switch compare-switch" role="tablist" aria-label="สลับมุมมองรายการคำเฉพาะ ประวัติ Commit และหมวด">
           <button type="button" class="mode-switch-btn ${tagStudioTab === "list" ? "active" : ""}" data-tag-sub="list" role="tab" aria-selected="${tagStudioTab === "list"}">🏷️ รายการคำเฉพาะ (${allEntities.length})</button>
+          <button type="button" class="mode-switch-btn ${tagStudioTab === "commits" ? "active" : ""}" data-tag-sub="commits" role="tab" aria-selected="${tagStudioTab === "commits"}">📜 ประวัติ Commit (${commitAllData.totalCount})</button>
           <button type="button" class="mode-switch-btn ${tagStudioTab === "cats" ? "active" : ""}" data-tag-sub="cats" role="tab" aria-selected="${tagStudioTab === "cats"}">⚙️ หมวด &amp; กฎ (${cats.length})</button>
         </div>
         ${
-          tagStudioTab === "list"
-            ? `<input id="tagStudioSearchInput" type="search" class="input studio-bar-search" placeholder="ค้นหาคำต้นฉบับ / คำไทย / Aliases..." value="${esc(tagStudioSearch)}" />`
+          tagStudioTab === "list" || tagStudioTab === "commits"
+            ? `<input id="tagStudioSearchInput" type="search" class="input studio-bar-search" placeholder="${tagStudioTab === "commits" ? "ค้นหาคำ / การเปลี่ยนแปลง..." : "ค้นหาคำต้นฉบับ / คำไทย / Aliases..."}" value="${esc(tagStudioSearch)}" />`
             : ""
         }
       </div>
@@ -1672,7 +1998,7 @@ function renderTagStudioPage(state, itemId, itemData) {
       </div>
     </div>
 
-    ${tagStudioTab === "cats" ? catsPanelHtml : listPanelHtml}
+    ${tagStudioTab === "cats" ? catsPanelHtml : tagStudioTab === "commits" ? commitsPanelHtml : listPanelHtml}
     ${drawerHtml}
   `;
 }
@@ -1710,7 +2036,10 @@ function renderStepWorkspace(state, itemId, itemData) {
         : ""
     }
 
-    ${activeStep === 4 && showPolishBar ? renderPolishPanel(state, itemData) : ""}
+    ${activeStep === 4 && showPolishBar ? renderPolishPanel(state, itemData, itemId) : ""}
+    ${(activeStep === 3 || activeStep === 4) ? renderMultiSelectBar(state, itemId, activeStep, itemData) : ""}
+    ${activeStep === 3 && state.batchParaJob?.itemId === itemId && state.batchParaJob.status === "running" ? `<div class="card" style="margin-bottom:12px;">${renderBatchParaProgress(state, itemId)}</div>` : ""}
+    ${activeStep === 3 && polishPending ? `<div class="card polish-bar">${renderPolishDiffPreview(polishPending)}</div>` : ""}
 
     <div class="stack-col">
       ${renderParagraphWorkspace(state, itemData, { editableSource: true, editableFinal: true, allowLayerSwitch: activeStep === 4, allowRetranslate: activeStep === 3 || activeStep === 4, itemId })}
@@ -1841,13 +2170,22 @@ function getDirectionMeta(dir) {
   return { label: "⬆️ พัฒนา", cls: "is-growth" };
 }
 
+function renderCommitRefBtn(m) {
+  const targetItem = m?.refItemId || m?.fromItemId || "";
+  if (!targetItem) return "";
+  const code = m.refChapterCode || m.chapterCode || targetItem;
+  const hasPara = Number.isInteger(m.refParaIdx) && m.refParaIdx >= 0;
+  const tip = m.refQuote ? `เปิดดูจุดอ้างอิง: "${m.refQuote}"` : `เปิดดูตอน ${code}`;
+  return `<button type="button" class="mini-text-btn commit-ref-btn" data-jump-commit-ref="1" data-ref-item="${esc(targetItem)}" data-ref-para="${hasPara ? m.refParaIdx : 0}" title="${esc(tip)}">📍 ${esc(code)}${hasPara ? ` · ¶${m.refParaIdx + 1}` : ""}</button>`;
+}
+
 function renderTraitPillsPreview(raw, mode = "trait") {
   const tokens = parseTraitTokens(raw);
   if (!tokens.length) return "";
   return tokens
     .map((t) => {
-      const cls = t.sign === "-" ? "is-neg" : mode === "skill" ? "is-skill" : mode === "pref" ? "is-pref" : "is-pos";
-      const prefix = t.sign === "-" ? (mode === "pref" ? "−ไม่ชอบ" : "−") : mode === "pref" ? "+ชอบ" : "+";
+      const cls = t.sign === "~" ? "is-clear" : t.sign === "-" ? "is-neg" : mode === "skill" ? "is-skill" : mode === "pref" ? "is-pref" : "is-pos";
+      const prefix = t.sign === "~" ? "~เลิกห้าม " : t.sign === "-" ? (mode === "pref" ? "−ไม่ชอบ" : "−") : mode === "pref" ? "+ชอบ" : "+";
       return `<span class="trait-pill ${cls}">${prefix} ${esc(t.label)}</span>`;
     })
     .join("");
@@ -2376,6 +2714,326 @@ function renderDialoguePresetsManager(state) {
   `;
 }
 
+function renderTimelineManager(state, itemId) {
+  const relData = getAllGroupRelationTimelines(state, itemId);
+  const charData = getAllGroupCharacterTimelines(state, itemId);
+  const groupItems = relData.items || [];
+  const currentChapterCode = groupItems.find((it) => it.id === itemId)?.code || itemId;
+  const q = dlgStudioSearch.trim().toLowerCase();
+
+  const filteredPairs = q
+    ? relData.pairs.filter(
+        (p) =>
+          (p.speaker || "").toLowerCase().includes(q) ||
+          (p.listener || "").toLowerCase().includes(q) ||
+          p.milestones.some((m) =>
+            [m.relation, m.selfPronoun, m.addressTerm, m.speechStyle, m.trigger, m.chapterCode]
+              .some((v) => String(v || "").toLowerCase().includes(q))
+          )
+      )
+    : relData.pairs;
+
+  const filteredChars = q
+    ? charData.characters.filter(
+        (c) =>
+          (c.entity.source || "").toLowerCase().includes(q) ||
+          (c.entity.target || "").toLowerCase().includes(q) ||
+          c.resolved.allMilestones.some((m) =>
+            [m.traitDelta, m.skillDelta, m.trigger, m.chapterCode]
+              .some((v) => String(v || "").toLowerCase().includes(q))
+          )
+      )
+    : charData.characters;
+
+  const editingRel = relData.milestones.find((m) => m.id === editingTlRelId) || null;
+  const showRelForm = tlRelFormOpen || Boolean(editingRel);
+  const charItems = buildCharacterComboItems(state, itemId);
+  const relItems = buildRelationComboItems(state);
+
+  const editCharObj = editingTlCharTarget
+    ? charData.characters.find((c) => c.entity.id === editingTlCharTarget.entityId)
+    : null;
+  const editCharMs = editCharObj
+    ? editCharObj.resolved.allMilestones.find((m) => m.id === editingTlCharTarget?.milestoneId) || null
+    : null;
+  const showCharForm = tlCharFormOpen || Boolean(editCharMs);
+
+  const relPanelHtml = `
+    <section class="card stack-col">
+      <div class="card-head-row">
+        <div>
+          <h3>💬 ไทม์ไลน์ความสัมพันธ์รายคู่ (${filteredPairs.length} คู่ · ${relData.milestones.length} กฎ)</h3>
+          <p class="card-sub">กฎที่กำลังมีผล ณ ตอน <code>${esc(currentChapterCode)}</code> จะถูกส่งให้ AI อัตโนมัติตอนแปล โดยไม่ต้องลากคลุมบทพูดซ้ำทุกตอน</p>
+        </div>
+        <button type="button" class="btn primary mini-submit" data-toggle-tl-rel-form="1">${tlRelFormOpen && !editingRel ? "ปิดฟอร์ม" : "+ เพิ่มกฎความสัมพันธ์"}</button>
+      </div>
+
+      ${
+        showRelForm
+          ? `<form id="tlRelForm" class="preset-form stack-col">
+              <div class="field-label">${editingRel ? `✏️ แก้ไขกฎ: ${esc(editingRel.speaker)} → ${esc(editingRel.listener)} (${esc(editingRel.chapterCode)})` : "+ เพิ่มกฎความสัมพันธ์ประจำคู่ (มีผลตั้งแต่ตอนที่เลือกเป็นต้นไป)"}</div>
+              <div class="form-row-2">
+                <div class="field-compact">
+                  <label for="tlRelSpeaker">ผู้พูด *</label>
+                  ${renderSmartCombobox({ comboKey: "tl_rel_sp", comboKind: "character", value: editingRel ? editingRel.speaker : "", placeholder: "พิมพ์ชื่อตัวละคร...", inputId: "tlRelSpeaker", items: charItems })}
+                </div>
+                <div class="field-compact">
+                  <label for="tlRelListener">ผู้ฟัง *</label>
+                  ${renderSmartCombobox({ comboKey: "tl_rel_li", comboKind: "character", value: editingRel ? editingRel.listener : "", placeholder: "พิมพ์ชื่อตัวละคร...", inputId: "tlRelListener", items: charItems })}
+                </div>
+              </div>
+              <div class="form-row-3">
+                <div class="field-compact">
+                  <label for="tlRelFromItem">เริ่มมีผลตั้งแต่ตอน</label>
+                  <select id="tlRelFromItem" class="select">
+                    ${groupItems.map((it) => `<option value="${esc(it.id)}" ${(editingRel?.fromItemId || itemId) === it.id ? "selected" : ""}>${esc(it.code || it.id)} · ${esc(it.title || "")}</option>`).join("")}
+                  </select>
+                </div>
+                <div class="field-compact">
+                  <label for="tlRelDir">ทิศทาง</label>
+                  <select id="tlRelDir" class="select">
+                    <option value="growth" ${editingRel?.direction === "growth" ? "selected" : ""}>⬆️ สนิท/ดีขึ้น</option>
+                    <option value="regression" ${editingRel?.direction === "regression" ? "selected" : ""}>⬇️ ห่างเหิน/แตกหัก</option>
+                    <option value="shift" ${(editingRel?.direction || "shift") === "shift" ? "selected" : ""}>🔄 เปลี่ยนสถานะ</option>
+                  </select>
+                </div>
+                <div class="field-compact">
+                  <label for="tlRelGender">เพศผู้พูด</label>
+                  <select id="tlRelGender" class="select">
+                    ${GENDER_OPTIONS.map((g) => `<option value="${esc(g)}" ${(editingRel?.gender || "ไม่ระบุ") === g ? "selected" : ""}>${esc(g)}</option>`).join("")}
+                  </select>
+                </div>
+              </div>
+              <div class="field-compact">
+                <label for="tlRelPreset">ความสัมพันธ์ / บริบทสังคม</label>
+                ${renderSmartCombobox({ comboKey: "tl_rel_preset", comboKind: "relation", value: editingRel ? editingRel.relation || "" : "", placeholder: "พิมพ์หรือเลือกบริบท...", inputId: "tlRelPreset", items: relItems })}
+              </div>
+              <div class="form-row-3">
+                <div class="field-compact">
+                  <label for="tlRelSelf">คำแทนตัวเอง (ไม่บังคับ)</label>
+                  <input id="tlRelSelf" type="text" class="input" placeholder="ว่าง = อัตโนมัติตามนิสัย" value="${editingRel ? esc(editingRel.selfPronoun || "") : ""}" />
+                </div>
+                <div class="field-compact">
+                  <label for="tlRelAddr">คำเรียกอีกฝ่าย (ไม่บังคับ)</label>
+                  <input id="tlRelAddr" type="text" class="input" placeholder="เช่น พี่ชาย / ชื่อ · ว่าง = ตามนิสัย" value="${editingRel ? esc(editingRel.addressTerm || "") : ""}" />
+                </div>
+                <div class="field-compact">
+                  <label for="tlRelPart">หางเสียง (ไม่บังคับ)</label>
+                  <input id="tlRelPart" type="text" class="input" placeholder="ว่าง = อัตโนมัติตามนิสัย" value="${editingRel ? esc(editingRel.particle || "") : ""}" />
+                </div>
+              </div>
+              <div class="field-compact">
+                <label>🎩 หมวก / ท่าทีเมื่อคุยกับคนนี้ (+ปรับ / -ปิดชั่วคราว)</label>
+                ${renderTraitMixer({ mixerKey: "tl_rel_style", inputId: "tlRelStyle", value: editingRel ? editingRel.speechStyle || "" : "", placeholder: "เช่น +ขี้อ้อน -ทางการ", mode: "trait" })}
+              </div>
+              <div class="field-compact">
+                <label for="tlRelTrigger">เหตุกระตุ้น / บริบท (ทำไมถึงเปลี่ยน)</label>
+                <input id="tlRelTrigger" type="text" class="input" placeholder="เช่น ตั้งแต่ต้นเรื่อง / หลังช่วยชีวิตกันในศึกประตูเหนือ" value="${editingRel ? esc(editingRel.trigger || "") : ""}" />
+              </div>
+              <div class="btn-row end">
+                <button type="button" class="btn ghost" data-cancel-tl-rel="1">ยกเลิก</button>
+                <button type="submit" class="btn primary">${editingRel ? "✓ บันทึกการแก้ไข" : "+ เพิ่มกฎความสัมพันธ์"}</button>
+              </div>
+            </form>`
+          : ""
+      }
+
+      ${
+        filteredPairs.length === 0
+          ? `<div class="chapter-empty" style="padding:24px;">${relData.milestones.length === 0 ? "ยังไม่มีกฎความสัมพันธ์ระดับเรื่อง — กด <strong>+ เพิ่มกฎความสัมพันธ์</strong> ด้านบน เพื่อตั้งกฎให้คู่ตัวละครมีผลต่อเนื่องอัตโนมัติทุกตอนครับ" : "ไม่พบคู่ตัวละครที่ตรงกับคำค้นหา"}</div>`
+          : `<div class="timeline-pair-grid">${filteredPairs
+              .map(
+                (pair) => `
+              <article class="timeline-pair-card">
+                <div class="timeline-pair-head">
+                  <div class="dlg-compact-title">
+                    <strong>${esc(pair.speaker)}</strong>
+                    <span class="dlg-arrow">→</span>
+                    <strong>${esc(pair.listener)}</strong>
+                    ${pair.activeLatest ? `<span class="chip ok">✓ มีผล ณ ${esc(currentChapterCode)}</span>` : `<span class="chip">⏳ เริ่มตอนข้างหน้า</span>`}
+                  </div>
+                  <span class="chip">${pair.milestones.length} จุดเปลี่ยน</span>
+                </div>
+                <div class="milestone-list">
+                  ${pair.milestones
+                    .map((m) => {
+                      const dirMeta = getDirectionMeta(m.direction);
+                      const pronParts = [];
+                      if (m.selfPronoun) pronParts.push(`แทนตัว: ${m.selfPronoun}`);
+                      if (m.addressTerm) pronParts.push(`เรียก: ${m.addressTerm}`);
+                      if (m.particle) pronParts.push(`หางเสียง: ${m.particle}`);
+                      return `
+                        <div class="milestone-row ${m.isActive ? "is-active" : "is-future"} ${editingTlRelId === m.id ? "is-editing" : ""}">
+                          <div class="milestone-row-main">
+                            <div class="milestone-row-top">
+                              <span class="milestone-dir-badge ${m.isInitial ? "is-shift" : dirMeta.cls}">${m.isInitial ? "🌱 ตั้งต้น" : dirMeta.label}</span>
+                              <strong>ตั้งแต่ ${esc(m.chapterCode)}</strong>
+                              <span class="chip">${m.isActive ? "✓ กำลังมีผล" : "⏳ ตอนข้างหน้า"}</span>
+                              ${m.relation ? `<span class="chip ok">${esc(m.relation)}</span>` : ""}
+                              ${renderCommitRefBtn(m)}
+                            </div>
+                            ${!m.isInitial && m.diffSummary ? `<small class="git-diff-summary">🔀 เปลี่ยนแปลง: ${esc(m.diffSummary)}</small>` : ""}
+                            ${pronParts.length ? `<small class="milestone-trigger">${esc(pronParts.join(" · "))}</small>` : `<small class="muted-italic">✨ สรรพนามอัตโนมัติตามนิสัยตัวละคร</small>`}
+                            ${m.speechStyle ? `<div class="milestone-row-deltas">${renderTraitPillsPreview(m.speechStyle, "trait")}</div>` : ""}
+                            ${m.basePreset && m.styleAddOn ? `<div class="addon-diff-line"><small>Add-on จาก ${esc(m.basePreset)}:</small>${renderTraitPillsPreview(m.styleAddOn, "trait")}</div>` : ""}
+                            ${m.trigger ? `<small class="milestone-trigger">เหตุกระตุ้น: ${esc(m.trigger)}</small>` : ""}
+                          </div>
+                          <div class="entity-row-actions">
+                            <button type="button" class="mini-text-btn" data-edit-tl-rel="${esc(m.id)}">แก้</button>
+                            <button type="button" class="mini-text-btn danger-text" data-del-tl-rel="${esc(m.id)}" title="ลบจุดเปลี่ยนนี้">✕</button>
+                          </div>
+                        </div>
+                      `;
+                    })
+                    .join("")}
+                </div>
+              </article>
+            `
+              )
+              .join("")}</div>`
+      }
+    </section>
+  `;
+
+  const charPanelHtml = `
+    <section class="card stack-col">
+      <div class="card-head-row">
+        <div>
+          <h3>👤 เส้นพัฒนาการตัวละครทั้งเรื่อง (${charData.totalMilestones} จุดเปลี่ยน · ${charData.characters.length} ตัวละคร)</h3>
+          <p class="card-sub">ดูภาพรวมจุดเปลี่ยนนิสัยและทักษะของทุกตัวละคร ณ ตอน <code>${esc(currentChapterCode)}</code> โดยไม่ต้องเปิดดูทีละ Tag</p>
+        </div>
+        <button type="button" class="btn primary mini-submit" data-toggle-tl-char-form="1" ${charData.characters.length === 0 ? "disabled" : ""}>${tlCharFormOpen && !editCharMs ? "ปิดฟอร์ม" : "+ เพิ่มจุดเปลี่ยนตัวละคร"}</button>
+      </div>
+
+      ${
+        showCharForm && charData.characters.length > 0
+          ? `<form id="tlCharMsForm" class="preset-form stack-col">
+              <div class="field-label">${editCharMs ? `✏️ แก้ไขจุดเปลี่ยน: ${esc(editCharObj?.entity.source || "")} (${esc(editCharMs.chapterCode)})` : "+ เพิ่มจุดเปลี่ยนตัวละครตามตอน"}</div>
+              <div class="form-row-2">
+                <div class="field-compact">
+                  <label for="tlCharEntId">ตัวละคร *</label>
+                  <select id="tlCharEntId" class="select" ${editCharMs ? "disabled" : ""}>
+                    ${charData.characters.map((c) => `<option value="${esc(c.entity.id)}|${esc(c.ownerItemId)}" ${(editingTlCharTarget?.entityId || "") === c.entity.id ? "selected" : ""}>${esc(c.entity.source)} → ${esc(c.entity.target)}</option>`).join("")}
+                  </select>
+                </div>
+                <div class="field-compact">
+                  <label for="tlCharFromItem">เริ่มมีผลตั้งแต่ตอน</label>
+                  <select id="tlCharFromItem" class="select">
+                    ${groupItems.map((it) => `<option value="${esc(it.id)}" ${(editCharMs?.fromItemId || itemId) === it.id ? "selected" : ""}>${esc(it.code || it.id)} · ${esc(it.title || "")}</option>`).join("")}
+                  </select>
+                </div>
+              </div>
+              <div class="form-row-2">
+                <div class="field-compact">
+                  <label for="tlCharDir">ทิศทาง</label>
+                  <select id="tlCharDir" class="select">
+                    <option value="growth" ${(editCharMs?.direction || "growth") === "growth" ? "selected" : ""}>⬆️ พัฒนาขึ้น</option>
+                    <option value="regression" ${editCharMs?.direction === "regression" ? "selected" : ""}>⬇️ ด้อยลง / บาดแผล</option>
+                    <option value="shift" ${editCharMs?.direction === "shift" ? "selected" : ""}>🔄 เปลี่ยนแนว</option>
+                  </select>
+                </div>
+                <div class="field-compact">
+                  <label for="tlCharDomain">มิติที่เปลี่ยน</label>
+                  <select id="tlCharDomain" class="select">
+                    <option value="trait" ${(editCharMs?.domain || "trait") === "trait" ? "selected" : ""}>🎭 นิสัย/จิตใจ</option>
+                    <option value="skill" ${editCharMs?.domain === "skill" ? "selected" : ""}>⚔️ ทักษะ/พลัง</option>
+                    <option value="both" ${editCharMs?.domain === "both" ? "selected" : ""}>🎭+⚔️ ทั้งคู่</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-row-2">
+                <div class="field-compact">
+                  <label>นิสัยที่เปลี่ยน (+เพิ่ม / -ถอดออก)</label>
+                  ${renderTraitMixer({ mixerKey: "tl_char_trait", inputId: "tlCharTraitDelta", value: editCharMs?.traitDelta || "", placeholder: "เช่น +เด็ดเดี่ยว -ขี้อาย", mode: "trait" })}
+                </div>
+                <div class="field-compact">
+                  <label>ทักษะ / สถานะ (+ได้ / -เสีย)</label>
+                  ${renderTraitMixer({ mixerKey: "tl_char_skill", inputId: "tlCharSkillDelta", value: editCharMs?.skillDelta || "", placeholder: "เช่น +อ่านแผนที่ -บาดเจ็บ", mode: "skill" })}
+                </div>
+              </div>
+              <div class="field-compact">
+                <label for="tlCharTrigger">เหตุกระตุ้น / บริบท</label>
+                <input id="tlCharTrigger" type="text" class="input" placeholder="เช่น รอดจากหอคอยคนเดียว" value="${editCharMs ? esc(editCharMs.trigger || "") : ""}" />
+              </div>
+              <div class="btn-row end">
+                <button type="button" class="btn ghost" data-cancel-tl-char="1">ยกเลิก</button>
+                <button type="submit" class="btn primary">${editCharMs ? "✓ บันทึกจุดเปลี่ยน" : "+ เพิ่มจุดเปลี่ยน"}</button>
+              </div>
+            </form>`
+          : ""
+      }
+
+      ${
+        filteredChars.length === 0
+          ? `<div class="chapter-empty" style="padding:24px;">ยังไม่มี Tag หมวดตัวละครในเรื่องนี้</div>`
+          : `<div class="timeline-pair-grid">${filteredChars
+              .map(({ entity: e, ownerItemId, resolved }) => {
+                return `
+                  <article class="timeline-pair-card">
+                    <div class="timeline-pair-head">
+                      <div class="dlg-compact-title">
+                        <strong>${esc(e.source)}</strong>
+                        <span class="dlg-arrow">→</span>
+                        <strong class="studio-row-target">${esc(e.target)}</strong>
+                        ${e.gender && e.gender !== "ไม่ระบุ" ? `<span class="chip">${esc(e.gender)}</span>` : ""}
+                      </div>
+                      <span class="chip ${resolved.activeMilestones.length > 0 ? "ok" : ""}">${resolved.allMilestones.length} จุดเปลี่ยน</span>
+                    </div>
+                    <div class="milestone-live-state">
+                      <small>สุทธิ ณ <code>${esc(currentChapterCode)}</code>:</small>
+                      ${resolved.formattedStyle ? renderTraitPillsPreview(resolved.formattedStyle, "trait") : `<span class="chip">ยังไม่ระบุแก่นนิสัย</span>`}
+                      ${resolved.positiveSkills.map((sk) => `<span class="trait-pill is-skill">+ ${esc(sk)}</span>`).join("")}
+                      ${resolved.negativeSkills.map((sk) => `<span class="trait-pill is-neg">- ${esc(sk)}</span>`).join("")}
+                    </div>
+                    ${
+                      resolved.allMilestones.length === 0
+                        ? `<small class="muted-italic">ยังไม่มีจุดเปลี่ยนพัฒนาการตามตอน</small>`
+                        : `<div class="milestone-list">${resolved.allMilestones
+                            .map((m) => {
+                              const dirMeta = getDirectionMeta(m.direction);
+                              return `
+                                <div class="milestone-row ${m.isActive ? "is-active" : "is-future"}">
+                                  <div class="milestone-row-main">
+                                    <div class="milestone-row-top">
+                                      <span class="milestone-dir-badge ${dirMeta.cls}">${dirMeta.label}</span>
+                                      <strong>ตั้งแต่ ${esc(m.chapterCode)}</strong>
+                                      <span class="chip">${m.isActive ? "✓ กำลังมีผล" : "⏳ ตอนข้างหน้า"}</span>
+                                      ${renderCommitRefBtn(m)}
+                                    </div>
+                                    <div class="milestone-row-deltas">
+                                      ${m.traitDelta ? renderTraitPillsPreview(m.traitDelta, "trait") : ""}
+                                      ${m.skillDelta ? renderTraitPillsPreview(m.skillDelta, "skill") : ""}
+                                    </div>
+                                    ${m.trigger ? `<small class="milestone-trigger">เหตุกระตุ้น: ${esc(m.trigger)}</small>` : ""}
+                                  </div>
+                                  <div class="entity-row-actions">
+                                    <button type="button" class="mini-text-btn" data-edit-tl-char="${esc(m.id)}" data-tl-char-ent="${esc(e.id)}" data-tl-char-owner="${esc(ownerItemId)}">แก้</button>
+                                    <button type="button" class="mini-text-btn danger-text" data-del-tl-char="${esc(m.id)}" data-tl-char-ent="${esc(e.id)}" data-tl-char-owner="${esc(ownerItemId)}" title="ลบจุดเปลี่ยนนี้">✕</button>
+                                  </div>
+                                </div>
+                              `;
+                            })
+                            .join("")}</div>`
+                    }
+                  </article>
+                `;
+              })
+              .join("")}</div>`
+      }
+    </section>
+  `;
+
+  return `
+    <div class="timeline-sub-bar">
+      <div class="provider-switch compare-switch" role="tablist" aria-label="สลับมุมมองไทม์ไลน์ความสัมพันธ์และตัวละคร">
+        <button type="button" class="mode-switch-btn ${timelineSubTab === "relations" ? "active" : ""}" data-tl-sub="relations" role="tab" aria-selected="${timelineSubTab === "relations"}">💬 ความสัมพันธ์รายคู่ (${relData.pairs.length} คู่)</button>
+        <button type="button" class="mode-switch-btn ${timelineSubTab === "characters" ? "active" : ""}" data-tl-sub="characters" role="tab" aria-selected="${timelineSubTab === "characters"}">👤 พัฒนาการตัวละคร (${charData.totalMilestones})</button>
+      </div>
+    </div>
+    ${timelineSubTab === "characters" ? charPanelHtml : relPanelHtml}
+  `;
+}
+
 function renderDialogueStudioPage(state, itemData) {
   const list = itemData.dialogues || [];
   const relPresets = getRelationPresets(state);
@@ -2395,15 +3053,76 @@ function renderDialogueStudioPage(state, itemData) {
   const currentChapterCode = groupOrder.items.find((it) => it.id === activeItemId)?.code || activeItemId;
   const relItems = buildRelationComboItems(state);
   const charItems = buildCharacterComboItems(state, activeItemId);
+  const sourceParasLower = splitParagraphs(itemData.sourceText).map((p) => p.toLowerCase());
+  const relTlSummary = getAllGroupRelationTimelines(state, activeItemId);
+  const charTlSummary = getAllGroupCharacterTimelines(state, activeItemId);
+  const tlTotalCount = relTlSummary.milestones.length + charTlSummary.totalMilestones;
+
+  const activeGroupRules = relTlSummary.pairs
+    .map((p) => p.activeLatest)
+    .filter(Boolean)
+    .filter((m) =>
+      !q
+        ? true
+        : [m.speaker, m.listener, m.relation, m.selfPronoun, m.addressTerm, m.speechStyle, m.chapterCode].some((v) =>
+            String(v || "").toLowerCase().includes(q)
+          )
+    );
+
+  const activeGroupRulesHtml =
+    activeGroupRules.length === 0
+      ? ""
+      : `
+        <section class="active-timeline-strip">
+          <div class="active-tl-head">
+            <div>
+              <strong>📈 กฎความสัมพันธ์ที่กำลังมีผล ณ ตอน <code>${esc(currentChapterCode)}</code> (จากไทม์ไลน์ · ${activeGroupRules.length} คู่)</strong>
+              <small class="muted-hint" style="display:block;">ระบบส่งกฎเหล่านี้ให้ AI อัตโนมัติตอนแปลตอนนี้ แม้ยังไม่ได้ลากคลุมบทพูดด้านล่าง</small>
+            </div>
+            <button type="button" class="mini-text-btn" data-dlg-tab="timeline">📈 จัดการไทม์ไลน์</button>
+          </div>
+          <div class="active-tl-grid">
+            ${activeGroupRules
+              .map((m) => {
+                const pronParts = [];
+                if (m.selfPronoun) pronParts.push(`แทนตัว: ${m.selfPronoun}`);
+                if (m.addressTerm) pronParts.push(`เรียก: ${m.addressTerm}`);
+                if (m.particle) pronParts.push(`หางเสียง: ${m.particle}`);
+                return `
+                  <div class="active-tl-card">
+                    <div class="active-tl-card-top">
+                      <div class="dlg-compact-title">
+                        <strong>${esc(m.speaker)}</strong>
+                        <span class="dlg-arrow">→</span>
+                        <strong>${esc(m.listener)}</strong>
+                        ${m.relation ? `<span class="chip ok">${esc(m.relation)}</span>` : ""}
+                        <span class="chip">ตั้งแต่ ${esc(m.chapterCode)}</span>
+                      </div>
+                      <div class="btn-row" style="gap:4px;">
+                        ${renderCommitRefBtn(m)}
+                        <button type="button" class="mini-text-btn" data-jump-edit-tl-rel="${esc(m.id)}">✏️ แก้</button>
+                      </div>
+                    </div>
+                    ${pronParts.length ? `<small class="milestone-trigger">${esc(pronParts.join(" · "))}</small>` : `<small class="muted-italic">✨ สรรพนามอัตโนมัติตามนิสัยตัวละคร</small>`}
+                    ${m.speechStyle ? `<div class="entity-trait-row">${renderTraitPillsPreview(m.speechStyle, "trait")}</div>` : ""}
+                    ${m.basePreset && m.styleAddOn ? `<div class="addon-diff-line"><small>Add-on:</small>${renderTraitPillsPreview(m.styleAddOn, "trait")}</div>` : ""}
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        </section>
+      `;
 
   const cardsHtml =
     filtered.length === 0
-      ? `<div class="card"><div class="chapter-empty" style="padding:20px;">${list.length === 0 ? "ยังไม่มีบทพูดในตอนนี้ กด <strong>+ เพิ่มบทพูดใหม่</strong> ด้านบน หรือลากคลุมประโยคคำพูดในหน้าแปลนิยายครับ" : "ไม่พบคู่สนทนาที่ตรงกับคำค้นหา"}</div></div>`
-      : `<div class="dialogue-studio-grid">${filtered
+      ? `${activeGroupRulesHtml}<div class="card"><div class="chapter-empty" style="padding:20px;">${list.length === 0 ? "ยังไม่มีบทพูดเฉพาะประโยคในตอนนี้ กด <strong>+ เพิ่มบทพูดใหม่</strong> ด้านบน หรือลากคลุมประโยคคำพูดในหน้าแปลนิยายครับ" : "ไม่พบคู่สนทนาที่ตรงกับคำค้นหา"}</div></div>`
+      : `${activeGroupRulesHtml}<div class="dialogue-studio-grid">${filtered
           .map((d, idx) => {
             const isSelected = selectedDlgId === d.id;
             const isEditing = editingDlgId === d.id;
-            const paraIdx = findDialogueParaIdx(itemData.sourceText, d.quote);
+            const qLow = (d.quote || "").trim().toLowerCase();
+            const paraIdx = qLow ? sourceParasLower.findIndex((p) => p.includes(qLow)) : -1;
             const charEnt = findCharacterEntity(state, activeItemId, d.speaker);
             const gender = d.gender && d.gender !== "ไม่ระบุ" ? d.gender : charEnt?.gender || "ไม่ระบุ";
             const coreResolved = charEnt ? resolveCharacterAtChapter(state, activeItemId, charEnt) : null;
@@ -2422,10 +3141,10 @@ function renderDialogueStudioPage(state, itemData) {
                   <div class="dialogue-head">
                     <div class="dlg-compact-title">
                       <span class="dlg-idx">#${idx + 1}</span>
-                      <strong>${esc(d.speaker || "?")}</strong>
+                      <strong>${esc(d.speaker || "(ระบุผู้พูด)")}</strong>
                       ${gender !== "ไม่ระบุ" ? `<span class="dlg-gender-tag">(${esc(gender)})</span>` : ""}
                       <span class="dlg-arrow">→</span>
-                      <strong>${esc(d.listener || "?")}</strong>
+                      <strong>${esc(d.listener || "(ระบุผู้ฟัง)")}</strong>
                       <span class="chip ok">💬 ${esc(d.relation || "คู่สนทนา")}</span>
                       ${relMilestones.length > 0 ? `<span class="chip ok">📈 Timeline (${relMilestones.length})</span>` : ""}
                     </div>
@@ -2439,7 +3158,7 @@ function renderDialogueStudioPage(state, itemData) {
                       <button type="button" class="mini-text-btn danger-text" data-del-dlg="${esc(d.id)}" title="ลบบทพูดนี้">🗑️</button>
                     </div>
                   </div>
-                  <blockquote class="dlg-quote-clean">${esc(d.quote)}</blockquote>
+                  <blockquote class="dlg-quote-clean">${d.quote ? esc(d.quote) : `<span class="muted-italic">(ยังไม่ได้ระบุประโยคบทพูด)</span>`}</blockquote>
                   <div class="dlg-card-footer">
                     <div class="dlg-pronoun-line">${
                       pronParts.length
@@ -2566,23 +3285,26 @@ function renderDialogueStudioPage(state, itemData) {
     <div class="tag-studio-bar">
       <div class="btn-row" style="flex-wrap:wrap;gap:8px;">
         <button type="button" class="btn" data-close-dlg-studio="1">← กลับหน้าแปล</button>
-        <div class="provider-switch compare-switch" role="tablist" aria-label="สลับมุมมองคู่สนทนาและคลังคำ">
-          <button type="button" class="mode-switch-btn ${dlgStudioTab === "cards" ? "active" : ""}" data-dlg-tab="cards" role="tab" aria-selected="${dlgStudioTab === "cards"}">💬 คู่สนทนา (${list.length})</button>
+        <div class="provider-switch compare-switch" role="tablist" aria-label="สลับมุมมองคู่สนทนา ไทม์ไลน์ และคลังคำ">
+          <button type="button" class="mode-switch-btn ${dlgStudioTab === "cards" ? "active" : ""}" data-dlg-tab="cards" role="tab" aria-selected="${dlgStudioTab === "cards"}">💬 คู่สนทนาตอนนี้ (${list.length})</button>
+          <button type="button" class="mode-switch-btn ${dlgStudioTab === "timeline" ? "active" : ""}" data-dlg-tab="timeline" role="tab" aria-selected="${dlgStudioTab === "timeline"}">📈 ไทม์ไลน์ทั้งเรื่อง (${tlTotalCount})</button>
           <button type="button" class="mode-switch-btn ${dlgStudioTab === "presets" ? "active" : ""}" data-dlg-tab="presets" role="tab" aria-selected="${dlgStudioTab === "presets"}">🗂️ คลังความสัมพันธ์ &amp; แม่สี (${relPresets.length + stylePresets.length})</button>
         </div>
       </div>
       <div class="btn-row" style="flex-wrap:wrap;gap:6px;">
-        <input id="dlgStudioSearchInput" type="search" class="input studio-bar-search" placeholder="${dlgStudioTab === "presets" ? "ค้นหาในคลัง..." : "ค้นหาคู่สนทนา..."}" value="${esc(dlgStudioSearch)}" />
+        <input id="dlgStudioSearchInput" type="search" class="input studio-bar-search" placeholder="${dlgStudioTab === "presets" ? "ค้นหาในคลัง..." : dlgStudioTab === "timeline" ? "ค้นหาชื่อตัวละคร / จุดเปลี่ยน..." : "ค้นหาคู่สนทนา..."}" value="${esc(dlgStudioSearch)}" />
         ${
           dlgStudioTab === "presets"
             ? `<button type="button" class="btn ghost" data-reset-dlg-presets="1" title="คืนค่า Preset เริ่มต้นที่ถูกลบไป (ไม่ลบคำที่เพิ่มเอง)">↺ คืนค่าเริ่มต้น</button>`
-            : `<button type="button" class="btn" data-open-trash="dialogue">🗑️ ถังขยะ (${dlgTrashCount})</button>
-               <button type="button" class="btn primary" data-add-dlg="1">+ เพิ่มบทพูดใหม่</button>`
+            : dlgStudioTab === "timeline"
+              ? ""
+              : `<button type="button" class="btn" data-open-trash="dialogue">🗑️ ถังขยะ (${dlgTrashCount})</button>
+                 <button type="button" class="btn primary" data-add-dlg="1">+ เพิ่มบทพูดใหม่</button>`
         }
       </div>
     </div>
 
-    ${dlgStudioTab === "presets" ? renderDialoguePresetsManager(state) : cardsHtml}
+    ${dlgStudioTab === "presets" ? renderDialoguePresetsManager(state) : dlgStudioTab === "timeline" ? renderTimelineManager(state, activeItemId) : cardsHtml}
   `;
 }
 
@@ -2685,22 +3407,26 @@ function ensureQuickPopover() {
       const dd = wrap?.querySelector(".combo-dropdown");
       if (dd) dd.hidden = true;
 
-      if (kind === "character" && (key === "pop_edit_sp" || key === "pop_new_sp")) {
-        const isEdit = key === "pop_edit_sp";
-        const charEnt = findCharacterEntity(getState(), ctx.itemId, pickedVal);
-        const genderEl = popoverEl.querySelector(isEdit ? "#popEditDlgGender" : "#popDlgGender");
-        const styleInputEl = popoverEl.querySelector(
-          `[data-mixer-input="${isEdit ? "pop_edit_style" : "pop_new_style"}"]`
-        );
-        const selfEl = popoverEl.querySelector(isEdit ? "#popEditDlgSelf" : "#popDlgSelf");
-        const partEl = popoverEl.querySelector(isEdit ? "#popEditDlgPart" : "#popDlgPart");
-        if (genderEl && charEnt?.gender && charEnt.gender !== "ไม่ระบุ") genderEl.value = charEnt.gender;
-        const resolved = charEnt
-          ? resolveCharacterAtChapter(getState(), ctx.itemId, charEnt)?.formattedStyle || charEnt.defaultStyle || ""
-          : "";
-        if (styleInputEl) styleInputEl.placeholder = resolved ? `เสริมแก่น: ${resolved}` : "เช่น +ขี้อ้อน -ทางการ";
-        if (selfEl) selfEl.placeholder = charEnt?.defaultSelfPronoun ? `จาก Tag: ${charEnt.defaultSelfPronoun}` : "ว่าง = อัตโนมัติตามนิสัย";
-        if (partEl) partEl.placeholder = charEnt?.defaultParticle ? `จาก Tag: ${charEnt.defaultParticle}` : "ว่าง = อัตโนมัติตามนิสัย";
+      if (kind === "character" && (key === "pop_edit_sp" || key === "pop_new_sp" || key === "pop_edit_li" || key === "pop_new_li")) {
+        const isEdit = key === "pop_edit_sp" || key === "pop_edit_li";
+        const isSp = key === "pop_edit_sp" || key === "pop_new_sp";
+        if (isSp) {
+          const charEnt = findCharacterEntity(getState(), ctx.itemId, pickedVal);
+          const genderEl = popoverEl.querySelector(isEdit ? "#popEditDlgGender" : "#popDlgGender");
+          const styleInputEl = popoverEl.querySelector(
+            `[data-mixer-input="${isEdit ? "pop_edit_style" : "pop_new_style"}"]`
+          );
+          const selfEl = popoverEl.querySelector(isEdit ? "#popEditDlgSelf" : "#popDlgSelf");
+          const partEl = popoverEl.querySelector(isEdit ? "#popEditDlgPart" : "#popDlgPart");
+          if (genderEl && charEnt?.gender && charEnt.gender !== "ไม่ระบุ") genderEl.value = charEnt.gender;
+          const resolved = charEnt
+            ? resolveCharacterAtChapter(getState(), ctx.itemId, charEnt)?.formattedStyle || charEnt.defaultStyle || ""
+            : "";
+          if (styleInputEl) styleInputEl.placeholder = resolved ? `เสริมแก่น: ${resolved}` : "เช่น +ขี้อ้อน -ทางการ";
+          if (selfEl) selfEl.placeholder = charEnt?.defaultSelfPronoun ? `จาก Tag: ${charEnt.defaultSelfPronoun}` : "ว่าง = อัตโนมัติตามนิสัย";
+          if (partEl) partEl.placeholder = charEnt?.defaultParticle ? `จาก Tag: ${charEnt.defaultParticle}` : "ว่าง = อัตโนมัติตามนิสัย";
+        }
+        syncPopoverPairProfile(isEdit, ctx);
       } else if (kind === "relation") {
         const isEdit = key === "pop_edit_rel";
         const preset = getRelationPresets(getState()).find((p) => p.label.toLowerCase() === pickedVal.toLowerCase());
@@ -2779,17 +3505,26 @@ function ensureQuickPopover() {
       dd.hidden = false;
     }
     comboInput.setAttribute("aria-expanded", "true");
-    if (kind === "character" && (key === "pop_edit_sp" || key === "pop_new_sp")) {
-      const charEnt = findCharacterEntity(getState(), latestContext.itemId, comboInput.value);
-      const genderEl = popoverEl.querySelector(key === "pop_edit_sp" ? "#popEditDlgGender" : "#popDlgGender");
-      const styleInputEl = popoverEl.querySelector(
-        `[data-mixer-input="${key === "pop_edit_sp" ? "pop_edit_style" : "pop_new_style"}"]`
-      );
-      if (genderEl && charEnt?.gender && charEnt.gender !== "ไม่ระบุ") genderEl.value = charEnt.gender;
-      const resolved = charEnt
-        ? resolveCharacterAtChapter(getState(), latestContext.itemId, charEnt)?.formattedStyle || charEnt.defaultStyle || ""
-        : "";
-      if (styleInputEl && resolved) styleInputEl.placeholder = `เสริมแก่น: ${resolved}`;
+    if (kind === "character" && (key === "pop_edit_sp" || key === "pop_new_sp" || key === "pop_edit_li" || key === "pop_new_li")) {
+      const isEdit = key === "pop_edit_sp" || key === "pop_edit_li";
+      const isSp = key === "pop_edit_sp" || key === "pop_new_sp";
+      if (isSp) {
+        const charEnt = findCharacterEntity(getState(), latestContext.itemId, comboInput.value);
+        const genderEl = popoverEl.querySelector(isEdit ? "#popEditDlgGender" : "#popDlgGender");
+        const styleInputEl = popoverEl.querySelector(
+          `[data-mixer-input="${isEdit ? "pop_edit_style" : "pop_new_style"}"]`
+        );
+        const selfEl = popoverEl.querySelector(isEdit ? "#popEditDlgSelf" : "#popDlgSelf");
+        const partEl = popoverEl.querySelector(isEdit ? "#popEditDlgPart" : "#popDlgPart");
+        if (genderEl && charEnt?.gender && charEnt.gender !== "ไม่ระบุ") genderEl.value = charEnt.gender;
+        const resolved = charEnt
+          ? resolveCharacterAtChapter(getState(), latestContext.itemId, charEnt)?.formattedStyle || charEnt.defaultStyle || ""
+          : "";
+        if (styleInputEl) styleInputEl.placeholder = resolved ? `เสริมแก่น: ${resolved}` : "เช่น +ขี้อ้อน -ทางการ";
+        if (selfEl) selfEl.placeholder = charEnt?.defaultSelfPronoun ? `จาก Tag: ${charEnt.defaultSelfPronoun}` : "ว่าง = อัตโนมัติตามนิสัย";
+        if (partEl) partEl.placeholder = charEnt?.defaultParticle ? `จาก Tag: ${charEnt.defaultParticle}` : "ว่าง = อัตโนมัติตามนิสัย";
+      }
+      syncPopoverPairProfile(isEdit, latestContext);
     }
   });
 
@@ -2979,22 +3714,29 @@ function ensureQuickPopover() {
       if (!source || !target) return;
       const existingId = popoverState.mode === "edit_entity" ? popoverState.entityId : undefined;
       const existing = existingId ? (ctx.itemData.entities || []).find((e) => e.id === existingId) : null;
+      const amendBase = Boolean(document.getElementById("popTagAmendBase")?.checked);
+      const refQuote = popoverState.mode === "select" ? popoverState.text || source : source;
       closeQuickPopover();
       toastMsg = existing
         ? `✅ อัปเดต Tag "${source} → ${target}" แล้ว`
         : `✅ ติด Tag "${source} → ${target}" ลงเนื้อหาเรียบร้อย`;
-      upsertEntityTag(ctx.itemId, {
-        ...(existing || {}),
-        id: existingId,
-        source,
-        target,
-        categoryId,
-        note,
-        gender,
-        defaultSelfPronoun,
-        defaultParticle,
-        defaultStyle,
-      });
+      upsertEntityTag(
+        ctx.itemId,
+        {
+          ...(existing || {}),
+          id: existingId,
+          source,
+          target,
+          categoryId,
+          note,
+          gender,
+          defaultSelfPronoun,
+          defaultParticle,
+          defaultStyle,
+          scope: existing ? existing.scope : "group",
+        },
+        { amendBase, refParaIdx: ctx.state.translateState?.activeParaIdx ?? null, refQuote }
+      );
       return;
     }
 
@@ -3013,19 +3755,25 @@ function ensureQuickPopover() {
       const selfPronoun = document.getElementById("popEditDlgSelf").value.trim();
       const addressTerm = document.getElementById("popEditDlgAddr").value.trim();
       const particle = document.getElementById("popEditDlgPart").value.trim();
+      const amendHead = Boolean(document.getElementById("popEditAmendHead")?.checked);
       closeQuickPopover();
       toastMsg = `✅ อัปเดตคู่สนทนา "${speaker || "ตัวละคร A"} → ${listener || "ตัวละคร B"}" แล้ว`;
-      updateDialogueCard(ctx.itemId, dlgId, {
-        ...(quote ? { quote } : {}),
-        speaker: speaker || "ตัวละคร A",
-        listener: listener || "ตัวละคร B",
-        gender,
-        relation: relation || "คู่สนทนา",
-        speechStyle,
-        selfPronoun,
-        addressTerm,
-        particle,
-      });
+      updateDialogueCard(
+        ctx.itemId,
+        dlgId,
+        {
+          ...(quote ? { quote } : {}),
+          speaker: speaker || "ตัวละคร A",
+          listener: listener || "ตัวละคร B",
+          gender,
+          relation: relation || "คู่สนทนา",
+          speechStyle,
+          selfPronoun,
+          addressTerm,
+          particle,
+        },
+        { amendHead, refParaIdx: ctx.state.translateState?.activeParaIdx ?? null }
+      );
       return;
     }
 
@@ -3043,20 +3791,25 @@ function ensureQuickPopover() {
       const selfPronoun = document.getElementById("popDlgSelf")?.value?.trim() || "";
       const addressTerm = document.getElementById("popDlgAddr")?.value?.trim() || "";
       const particle = document.getElementById("popDlgPart")?.value?.trim() || "";
+      const amendHead = Boolean(document.getElementById("popNewAmendHead")?.checked);
       if (!quote) return;
       closeQuickPopover();
       toastMsg = `💬 ติดคู่สนทนา "${speaker || "ตัวละคร A"} → ${listener || "ตัวละคร B"}" เรียบร้อยแล้ว`;
-      addDialogueCard(ctx.itemId, {
-        quote,
-        speaker: speaker || "ตัวละคร A",
-        listener: listener || "ตัวละคร B",
-        gender,
-        relation: relVal || "คู่สนทนา",
-        speechStyle,
-        selfPronoun,
-        addressTerm,
-        particle,
-      });
+      addDialogueCard(
+        ctx.itemId,
+        {
+          quote,
+          speaker: speaker || "ตัวละคร A",
+          listener: listener || "ตัวละคร B",
+          gender,
+          relation: relVal || "คู่สนทนา",
+          speechStyle,
+          selfPronoun,
+          addressTerm,
+          particle,
+        },
+        { amendHead, refParaIdx: ctx.state.translateState?.activeParaIdx ?? null }
+      );
     }
   });
 
@@ -3079,6 +3832,49 @@ function positionPopover(el, x, y) {
   const top = y + 12 + popH > window.innerHeight ? Math.max(12, y - popH - 12) : y + 12;
   el.style.left = `${left}px`;
   el.style.top = `${top}px`;
+}
+
+function syncPopoverPairProfile(isEdit, ctx) {
+  if (!popoverEl || !ctx?.itemId) return;
+  const sp = popoverEl.querySelector(isEdit ? "#popEditDlgSpeaker" : "#popDlgSpeaker")?.value?.trim() || "";
+  const li = popoverEl.querySelector(isEdit ? "#popEditDlgListener" : "#popDlgListener")?.value?.trim() || "";
+  const bannerEl = popoverEl.querySelector("#popPairGitBanner");
+  if (!sp || !li) {
+    if (bannerEl) bannerEl.innerHTML = "";
+    return;
+  }
+  const saved = findBookDialogueProfile(getState(), sp, li, ctx.itemId);
+  if (saved) {
+    if (!isEdit) {
+      const relEl = popoverEl.querySelector("#popDlgPreset");
+      const genEl = popoverEl.querySelector("#popDlgGender");
+      const selfEl = popoverEl.querySelector("#popDlgSelf");
+      const addrEl = popoverEl.querySelector("#popDlgAddr");
+      const partEl = popoverEl.querySelector("#popDlgPart");
+      const styleWrap = popoverEl.querySelector('[data-trait-mixer="pop_new_style"]');
+      if (relEl && saved.relation) relEl.value = saved.relation;
+      if (genEl && saved.gender && saved.gender !== "ไม่ระบุ") genEl.value = saved.gender;
+      let filled = false;
+      if (selfEl && saved.selfPronoun) { selfEl.value = saved.selfPronoun; filled = true; }
+      if (addrEl && saved.addressTerm) { addrEl.value = saved.addressTerm; filled = true; }
+      if (partEl && saved.particle) { partEl.value = saved.particle; filled = true; }
+      if (filled) {
+        const det = popoverEl.querySelector(".pop-pron-details");
+        if (det) det.open = true;
+      }
+      if (styleWrap && saved.speechStyle) setMixerInPopover(styleWrap, saved.speechStyle);
+    }
+    const amendId = isEdit ? "popEditAmendHead" : "popNewAmendHead";
+    const showAmend = Boolean(saved.fromMilestone && saved.fromItemId && saved.fromItemId !== ctx.itemId);
+    if (bannerEl) {
+      bannerEl.innerHTML = `<div class="git-commit-hint">
+        <small>🔀 ดึงค่าล่าสุดของ <strong>${esc(sp)} → ${esc(li)}</strong> (จาก <code>${esc(saved.chapterCode || "เรื่องนี้")}</code>) · ถ้าไม่แก้จะไม่บันทึกซ้ำ · ถ้าแก้จะ Commit จุดเปลี่ยนที่ตอนนี้</small>
+        ${showAmend ? `<label class="git-amend-chk"><input id="${amendId}" type="checkbox" /> แก้ทับต้นทาง (<code>${esc(saved.chapterCode)}</code>) แทน</label>` : ""}
+      </div>`;
+    }
+  } else if (bannerEl) {
+    bannerEl.innerHTML = `<div class="git-commit-hint"><small>🌱 คู่สนทนาใหม่ — บันทึกแล้วจะจำค่าไว้ใช้ต่อทุกตอนอัตโนมัติ</small></div>`;
+  }
 }
 
 function renderDialoguePopoverBody({ mode, ctx, dlg = null, selectedText = "" }) {
@@ -3150,7 +3946,7 @@ function renderDialoguePopoverBody({ mode, ctx, dlg = null, selectedText = "" })
         ${renderTraitMixer({ mixerKey: `${keyPrefix}_style`, inputId: styleId, value: styleVal, placeholder: baseStyle ? `เสริมแก่น: ${baseStyle}` : "เช่น +ขี้อ้อน -ทางการ", mode: "trait" })}
       </div>
       <details class="pop-pron-details" ${explicitPronCount > 0 ? "open" : ""}>
-        <summary>▸ ล็อกสรรพนาม / หางเสียงเฉพาะประโยคนี้${explicitPronCount > 0 ? ` <span class="chip ok">${explicitPronCount}</span>` : ""}</summary>
+        <summary>▸ กำหนดสรรพนาม / คำเรียกคู่นี้${explicitPronCount > 0 ? ` <span class="chip ok">${explicitPronCount}</span>` : ""}</summary>
         <div class="pop-pron-body stack-col">
           <div class="form-row-2">
             <div class="field-compact">
@@ -3168,6 +3964,17 @@ function renderDialoguePopoverBody({ mode, ctx, dlg = null, selectedText = "" })
           </div>
         </div>
       </details>
+      <div id="popPairGitBanner">${(() => {
+        if (!speakerVal || !listenerVal) return "";
+        const saved = findBookDialogueProfile(ctx.state, speakerVal, listenerVal, ctx.itemId);
+        if (!saved) return `<div class="git-commit-hint"><small>🌱 คู่สนทนาใหม่ — บันทึกแล้วจะจำค่าไว้ใช้ต่อทุกตอนอัตโนมัติ</small></div>`;
+        const amendId = isEdit ? "popEditAmendHead" : "popNewAmendHead";
+        const showAmend = Boolean(saved.fromMilestone && saved.fromItemId && saved.fromItemId !== ctx.itemId);
+        return `<div class="git-commit-hint">
+          <small>🔀 อิงค่าล่าสุดจาก <code>${esc(saved.chapterCode || "เรื่องนี้")}</code> · ไม่แก้ = ไม่บันทึกซ้ำ · แก้ = Commit จุดเปลี่ยนที่ตอนนี้</small>
+          ${showAmend ? `<label class="git-amend-chk"><input id="${amendId}" type="checkbox" /> แก้ทับต้นทาง (<code>${esc(saved.chapterCode)}</code>) แทน</label>` : ""}
+        </div>`;
+      })()}</div>
       <div class="pop-actions">
         ${isEdit ? `<button type="button" class="mini-text-btn danger-text" data-pop-del-dlg="1">🗑️ ถอดออก</button>` : ""}
         <button type="button" class="mini-text-btn" data-pop-open-dlg-studio="1">⚙️ หน้าคู่สนทนา</button>
@@ -3256,7 +4063,16 @@ function renderQuickPopover() {
           </div>
           <div class="field-compact">
             <label>แก่นนิสัย (+มี / -ห้ามมี)</label>
-            ${renderTraitMixer({ mixerKey: "pop_tag_style", inputId: "popTagDefStyle", value: ent.defaultStyle || "", placeholder: "เช่น +สุขุม -พูดหยาบ", mode: "trait" })}
+            ${(() => {
+              const gOrder = getGroupOrderedItems(ctx.state, ctx.itemId);
+              const chCode = gOrder.items.find((it) => it.id === ctx.itemId)?.code || ctx.itemId;
+              const effStyle = ent.categoryId === "char" ? resolveCharacterAtChapter(ctx.state, ctx.itemId, ent)?.formattedStyle || ent.defaultStyle || "" : "";
+              return `${renderTraitMixer({ mixerKey: "pop_tag_style", inputId: "popTagDefStyle", value: effStyle, placeholder: "เช่น +สุขุม -พูดหยาบ", mode: "trait" })}
+                ${gOrder.currentIndex > 0 ? `<div class="git-commit-hint">
+                  <small>🔀 แก้นิสัยใน ${esc(chCode)} = Commit จุดเปลี่ยนตั้งแต่ตอนนี้</small>
+                  <label class="git-amend-chk"><input id="popTagAmendBase" type="checkbox" /> แก้ทับแก่นตั้งต้นแทน</label>
+                </div>` : ""}`;
+            })()}
           </div>
           <div class="form-row-2">
             <div class="field-compact">
@@ -3578,10 +4394,25 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       const ctx = getCurrentContext();
       if (!ctx || !ctx.itemId) return;
       const dlgId = createBtn.dataset.dlgId;
+      const comboKey = createBtn.dataset.comboKey || "";
       const comboKind = createBtn.dataset.comboKind;
       const newVal = createBtn.dataset.comboCreate;
-      const curDlg = (ctx.itemData.dialogues || []).find((d) => d.id === dlgId);
+      const curDlg = dlgId ? (ctx.itemData.dialogues || []).find((d) => d.id === dlgId) : null;
       activeCombo = null;
+      if (!dlgId) {
+        const inputEl = container.querySelector(`[data-combo-input="${CSS.escape(comboKey)}"]`);
+        if (inputEl) inputEl.value = newVal;
+        const dd = inputEl?.closest("[data-combo-wrap]")?.querySelector(".combo-dropdown");
+        if (dd) dd.hidden = true;
+        if (comboKind === "relation") {
+          upsertRelationPreset({ label: newVal }, { silent: true });
+          toastMsg = `✅ เพิ่ม "${newVal}" เข้าคลังความสัมพันธ์แล้ว`;
+        } else {
+          upsertSpeechStylePreset({ label: newVal, desc: "" }, { silent: true });
+          toastMsg = `✅ เพิ่ม "${newVal}" เข้าคลังนิสัยการพูดแล้ว`;
+        }
+        return;
+      }
       if (comboKind === "relation") {
         upsertRelationPreset({
           label: newVal,
@@ -3606,66 +4437,99 @@ function attachDelegatedHandlers(container, getCurrentContext) {
     event.preventDefault();
     const ctx = getCurrentContext();
     if (!ctx || !ctx.itemId) return;
-      const dlgId = pickBtn.dataset.dlgId;
-      const comboKind = pickBtn.dataset.comboKind;
-      const pickedVal = pickBtn.dataset.comboPick;
-      activeCombo = null;
-      if (comboKind === "character") {
-        const key = pickBtn.dataset.comboKey || "";
-        const field = key.startsWith("li:") ? "listener" : "speaker";
-        const cur = (ctx.itemData.dialogues || []).find((d) => d.id === dlgId);
-        const nextSpeaker = field === "speaker" ? pickedVal : cur?.speaker;
-        const nextListener = field === "listener" ? pickedVal : cur?.listener;
-        const patch = { [field]: pickedVal };
-        if (field === "speaker") {
-          const charEnt = findCharacterEntity(getState(), ctx.itemId, pickedVal);
-          if (charEnt?.gender && charEnt.gender !== "ไม่ระบุ") patch.gender = charEnt.gender;
-        }
-        const saved = findBookDialogueProfile(getState(), nextSpeaker, nextListener, ctx.itemId);
-        if (saved?.fromMilestone) {
-          if (saved.relation) patch.relation = saved.relation;
-          if (saved.selfPronoun) patch.selfPronoun = saved.selfPronoun;
-          if (saved.addressTerm) patch.addressTerm = saved.addressTerm;
-          if (saved.particle) patch.particle = saved.particle;
-          if (saved.speechStyle !== undefined) patch.speechStyle = saved.speechStyle;
-          if (!patch.gender && saved.gender && saved.gender !== "ไม่ระบุ") patch.gender = saved.gender;
-        }
-        updateDialogueCard(ctx.itemId, dlgId, patch);
-      } else if (comboKind === "relation") {
+    const dlgId = pickBtn.dataset.dlgId;
+    const comboKey = pickBtn.dataset.comboKey || "";
+    const comboKind = pickBtn.dataset.comboKind;
+    const pickedVal = pickBtn.dataset.comboPick;
+    activeCombo = null;
+
+    if (!dlgId) {
+      const inputEl = container.querySelector(`[data-combo-input="${CSS.escape(comboKey)}"]`);
+      if (inputEl) inputEl.value = pickedVal;
+      const dd = inputEl?.closest("[data-combo-wrap]")?.querySelector(".combo-dropdown");
+      if (dd) dd.hidden = true;
+      if (comboKey === "tl_rel_sp" && comboKind === "character") {
+        const charEnt = findCharacterEntity(getState(), ctx.itemId, pickedVal);
+        const genderEl = document.getElementById("tlRelGender");
+        if (genderEl && charEnt?.gender && charEnt.gender !== "ไม่ระบุ") genderEl.value = charEnt.gender;
+      } else if (comboKey === "tl_rel_preset" && comboKind === "relation") {
         const preset = getRelationPresets(getState()).find((p) => p.label.toLowerCase() === pickedVal.toLowerCase());
         if (preset) {
-          const cur = (ctx.itemData.dialogues || []).find((d) => d.id === dlgId);
-          const charEnt = findCharacterEntity(getState(), ctx.itemId, cur?.speaker);
-          const coreNeg = new Set(
-            parseTraitTokens(resolveCharacterAtChapter(getState(), ctx.itemId, charEnt)?.formattedStyle || "")
-              .filter((t) => t.sign === "-")
-              .map((t) => t.label.toLowerCase())
-          );
-          const patch = { relation: preset.label };
-          if (preset.self && !charEnt?.defaultSelfPronoun) patch.selfPronoun = preset.self;
-          if (preset.addr) patch.addressTerm = preset.addr;
-          if (preset.particle && !charEnt?.defaultParticle) patch.particle = preset.particle;
-          if (preset.style) {
+          const spName = document.getElementById("tlRelSpeaker")?.value?.trim() || "";
+          const charEnt = findCharacterEntity(getState(), ctx.itemId, spName);
+          const selfEl = document.getElementById("tlRelSelf");
+          const addrEl = document.getElementById("tlRelAddr");
+          const partEl = document.getElementById("tlRelPart");
+          const genderEl = document.getElementById("tlRelGender");
+          const styleWrap = container.querySelector('[data-trait-mixer="tl_rel_style"]');
+          if (selfEl && preset.self && !charEnt?.defaultSelfPronoun) selfEl.value = preset.self;
+          if (addrEl && preset.addr) addrEl.value = preset.addr;
+          if (partEl && preset.particle && !charEnt?.defaultParticle) partEl.value = preset.particle;
+          if (genderEl && preset.gender && preset.gender !== "ไม่ระบุ" && (!charEnt?.gender || charEnt.gender === "ไม่ระบุ")) {
+            genderEl.value = preset.gender;
+          }
+          if (styleWrap && preset.style) {
+            const coreNeg = new Set(
+              parseTraitTokens(resolveCharacterAtChapter(getState(), ctx.itemId, charEnt)?.formattedStyle || "")
+                .filter((t) => t.sign === "-")
+                .map((t) => t.label.toLowerCase())
+            );
             const filteredHat = parseTraitTokens(preset.style).filter((t) => t.sign !== "+" || !coreNeg.has(t.label.toLowerCase()));
-            if (filteredHat.length) patch.speechStyle = formatTraitTokens(filteredHat);
+            if (filteredHat.length) setMixerInPopover(styleWrap, filteredHat);
           }
-          if (preset.gender && preset.gender !== "ไม่ระบุ" && (!charEnt?.gender || charEnt.gender === "ไม่ระบุ")) {
-            patch.gender = preset.gender;
-          }
-          updateDialogueCard(ctx.itemId, dlgId, patch);
-        } else {
-          updateDialogueCard(ctx.itemId, dlgId, { relation: pickedVal });
-        }
-      } else if (comboKind === "style") {
-        if (!dlgId) {
-          const inputEl = container.querySelector(`[data-combo-input="${CSS.escape(pickBtn.dataset.comboKey || "")}"]`);
-          if (inputEl) inputEl.value = pickedVal;
-          const dd = inputEl?.closest("[data-combo-wrap]")?.querySelector(".combo-dropdown");
-          if (dd) dd.hidden = true;
-        } else {
-          updateDialogueCard(ctx.itemId, dlgId, { speechStyle: pickedVal });
         }
       }
+      return;
+    }
+
+    if (comboKind === "character") {
+      const field = comboKey.startsWith("li:") ? "listener" : "speaker";
+      const cur = (ctx.itemData.dialogues || []).find((d) => d.id === dlgId);
+      const nextSpeaker = field === "speaker" ? pickedVal : cur?.speaker;
+      const nextListener = field === "listener" ? pickedVal : cur?.listener;
+      const patch = { [field]: pickedVal };
+      if (field === "speaker") {
+        const charEnt = findCharacterEntity(getState(), ctx.itemId, pickedVal);
+        if (charEnt?.gender && charEnt.gender !== "ไม่ระบุ") patch.gender = charEnt.gender;
+      }
+      const saved = findBookDialogueProfile(getState(), nextSpeaker, nextListener, ctx.itemId);
+      if (saved?.fromMilestone) {
+        patch.relation = saved.relation || "";
+        patch.selfPronoun = saved.selfPronoun || "";
+        patch.addressTerm = saved.addressTerm || "";
+        patch.particle = saved.particle || "";
+        patch.speechStyle = saved.speechStyle || "";
+        if (!patch.gender && saved.gender && saved.gender !== "ไม่ระบุ") patch.gender = saved.gender;
+      }
+      updateDialogueCard(ctx.itemId, dlgId, patch);
+    } else if (comboKind === "relation") {
+      const preset = getRelationPresets(getState()).find((p) => p.label.toLowerCase() === pickedVal.toLowerCase());
+      if (preset) {
+        const cur = (ctx.itemData.dialogues || []).find((d) => d.id === dlgId);
+        const charEnt = findCharacterEntity(getState(), ctx.itemId, cur?.speaker);
+        const coreNeg = new Set(
+          parseTraitTokens(resolveCharacterAtChapter(getState(), ctx.itemId, charEnt)?.formattedStyle || "")
+            .filter((t) => t.sign === "-")
+            .map((t) => t.label.toLowerCase())
+        );
+        const patch = { relation: preset.label };
+        if (preset.self && !charEnt?.defaultSelfPronoun) patch.selfPronoun = preset.self;
+        if (preset.addr) patch.addressTerm = preset.addr;
+        if (preset.particle && !charEnt?.defaultParticle) patch.particle = preset.particle;
+        if (preset.style) {
+          const filteredHat = parseTraitTokens(preset.style).filter((t) => t.sign !== "+" || !coreNeg.has(t.label.toLowerCase()));
+          if (filteredHat.length) patch.speechStyle = formatTraitTokens(filteredHat);
+        }
+        if (preset.gender && preset.gender !== "ไม่ระบุ" && (!charEnt?.gender || charEnt.gender === "ไม่ระบุ")) {
+          patch.gender = preset.gender;
+        }
+        updateDialogueCard(ctx.itemId, dlgId, patch);
+      } else {
+        updateDialogueCard(ctx.itemId, dlgId, { relation: pickedVal });
+      }
+    } else if (comboKind === "style") {
+      updateDialogueCard(ctx.itemId, dlgId, { speechStyle: pickedVal });
+    }
   });
 
   document.addEventListener("copy", () => {
@@ -3809,11 +4673,62 @@ function attachDelegatedHandlers(container, getCurrentContext) {
     const { itemId, itemData, state } = ctx;
     const ts = state.translateState;
 
+    const selectParaBtn = event.target.closest("[data-select-para]");
+    if (selectParaBtn) {
+      const idx = Number(selectParaBtn.dataset.selectPara);
+      if (Number.isInteger(idx) && idx >= 0) {
+        if (event.shiftKey && lastSelectedParaAnchor !== null) {
+          const from = Math.min(lastSelectedParaAnchor, idx);
+          const to = Math.max(lastSelectedParaAnchor, idx);
+          for (let i = from; i <= to; i++) selectedParas.add(i);
+          window.getSelection?.()?.removeAllRanges?.();
+        } else if (selectedParas.has(idx)) {
+          selectedParas.delete(idx);
+          lastSelectedParaAnchor = idx;
+        } else {
+          selectedParas.add(idx);
+          lastSelectedParaAnchor = idx;
+        }
+        preserveAnchorAndRun(idx, () => {
+          updateTranslateUI({ activeParaIdx: idx });
+        });
+      }
+      return;
+    }
+
+    if (event.target.closest("[data-clear-para-select]")) {
+      selectedParas.clear();
+      lastSelectedParaAnchor = null;
+      rerender();
+      return;
+    }
+
+    if (event.target.closest("[data-select-next5]")) {
+      const total = Math.max(
+        splitParagraphs(itemData.sourceText).length,
+        splitParagraphs(itemData.finalText || itemData.aiRawText).length,
+        1
+      );
+      const start = Math.min(ts.activeParaIdx || 0, Math.max(total - 1, 0));
+      const end = Math.min(total - 1, start + 4);
+      selectedParas.clear();
+      for (let i = start; i <= end; i++) selectedParas.add(i);
+      lastSelectedParaAnchor = start;
+      rerender();
+      return;
+    }
+
     const paraEl = event.target.closest("[data-para]");
     if (paraEl && !event.target.closest("button, textarea, input, select")) {
       const nextIdx = Number(paraEl.dataset.para);
       if (nextIdx !== ts.activeParaIdx) {
-        updateTranslateUI({ activeParaIdx: nextIdx });
+        if (!showPolishBar && ts.viewLayout !== "single") {
+          container.querySelectorAll(".para-row.active").forEach((el) => el.classList.remove("active"));
+          paraEl.classList.add("active");
+          updateTranslateUI({ activeParaIdx: nextIdx }, { silent: true });
+        } else {
+          updateTranslateUI({ activeParaIdx: nextIdx });
+        }
       }
       return;
     }
@@ -4084,7 +4999,54 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       tagDrawerOpen = false;
       catFormOpen = false;
       tagStudioTab = "list";
+      tagCommitSourceFilter = "";
       updateTranslateUI({ showTagStudio: false });
+      return;
+    }
+
+    const viewTagCommitsBtn = event.target.closest("[data-view-tag-commits]");
+    if (viewTagCommitsBtn) {
+      tagCommitSourceFilter = viewTagCommitsBtn.dataset.viewTagCommits || "";
+      tagStudioCatFilter = "all";
+      tagStudioTab = "commits";
+      rerender();
+      return;
+    }
+
+    if (event.target.closest("[data-clear-tag-commit-source]")) {
+      tagCommitSourceFilter = "";
+      rerender();
+      return;
+    }
+
+    const revertCommitBtn = event.target.closest("[data-revert-tag-commit]");
+    if (revertCommitBtn) {
+      const cid = revertCommitBtn.dataset.revertTagCommit;
+      const res = revertTagCommit(itemId, cid);
+      if (res?.ok) {
+        toastMsg = `↩️ ย้อนค่า Tag "${res.source} → ${res.target}" เรียบร้อยแล้ว`;
+      } else {
+        toastMsg = res?.message || "⚠️ ไม่สามารถย้อนค่า Commit นี้ได้";
+      }
+      rerender();
+      return;
+    }
+
+    const delCommitBtn = event.target.closest("[data-del-tag-commit]");
+    if (delCommitBtn) {
+      toastMsg = "🗑️ ลบรายการประวัติ Commit แล้ว";
+      deleteTagCommit(itemId, delCommitBtn.dataset.delTagCommit);
+      return;
+    }
+
+    const toggleScopeBtn = event.target.closest("[data-toggle-entity-scope]");
+    if (toggleScopeBtn) {
+      const nextScope = toggleEntityScope(itemId, toggleScopeBtn.dataset.toggleEntityScope);
+      toastMsg =
+        nextScope === "group"
+          ? "🌐 ขยายขอบเขต Tag นี้ให้ใช้ตรงกันทั้งเรื่องแล้ว"
+          : "📄 เปลี่ยนขอบเขต Tag นี้เป็นเฉพาะตอนนี้แล้ว";
+      rerender();
       return;
     }
 
@@ -4118,6 +5080,14 @@ function attachDelegatedHandlers(container, getCurrentContext) {
 
     if (event.target.closest("[data-open-dlg-studio]")) {
       closeQuickPopover();
+      dlgStudioTab = "cards";
+      updateTranslateUI({ showDialogueStudio: true, showTagStudio: false });
+      return;
+    }
+
+    if (event.target.closest("[data-open-timeline-studio]")) {
+      closeQuickPopover();
+      dlgStudioTab = "timeline";
       updateTranslateUI({ showDialogueStudio: true, showTagStudio: false });
       return;
     }
@@ -4129,6 +5099,10 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       editingStylePresetId = "";
       relFormOpen = false;
       styleFormOpen = false;
+      tlRelFormOpen = false;
+      editingTlRelId = "";
+      tlCharFormOpen = false;
+      editingTlCharTarget = null;
       dlgStudioTab = "cards";
       activeCombo = null;
       updateTranslateUI({ showDialogueStudio: false });
@@ -4140,6 +5114,100 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       dlgStudioTab = dlgTabBtn.dataset.dlgTab;
       activeCombo = null;
       rerender();
+      return;
+    }
+
+    const tlSubBtn = event.target.closest("[data-tl-sub]");
+    if (tlSubBtn) {
+      timelineSubTab = tlSubBtn.dataset.tlSub;
+      activeCombo = null;
+      rerender();
+      return;
+    }
+
+    if (event.target.closest("[data-toggle-tl-rel-form]")) {
+      if (editingTlRelId) {
+        editingTlRelId = "";
+        tlRelFormOpen = true;
+      } else {
+        tlRelFormOpen = !tlRelFormOpen;
+      }
+      rerender();
+      return;
+    }
+
+    if (event.target.closest("[data-cancel-tl-rel]")) {
+      editingTlRelId = "";
+      tlRelFormOpen = false;
+      rerender();
+      return;
+    }
+
+    const editTlRelBtn = event.target.closest("[data-edit-tl-rel]");
+    if (editTlRelBtn) {
+      editingTlRelId = editTlRelBtn.dataset.editTlRel;
+      tlRelFormOpen = true;
+      rerender();
+      return;
+    }
+
+    const jumpEditTlRelBtn = event.target.closest("[data-jump-edit-tl-rel]");
+    if (jumpEditTlRelBtn) {
+      dlgStudioTab = "timeline";
+      timelineSubTab = "relations";
+      editingTlRelId = jumpEditTlRelBtn.dataset.jumpEditTlRel;
+      tlRelFormOpen = true;
+      rerender();
+      return;
+    }
+
+    const delTlRelBtn = event.target.closest("[data-del-tl-rel]");
+    if (delTlRelBtn) {
+      const msId = delTlRelBtn.dataset.delTlRel;
+      if (editingTlRelId === msId) editingTlRelId = "";
+      toastMsg = "🗑️ ลบกฎความสัมพันธ์ออกจากไทม์ไลน์แล้ว";
+      deleteRelationMilestone(itemId, msId);
+      return;
+    }
+
+    if (event.target.closest("[data-toggle-tl-char-form]")) {
+      if (editingTlCharTarget) {
+        editingTlCharTarget = null;
+        tlCharFormOpen = true;
+      } else {
+        tlCharFormOpen = !tlCharFormOpen;
+      }
+      rerender();
+      return;
+    }
+
+    if (event.target.closest("[data-cancel-tl-char]")) {
+      editingTlCharTarget = null;
+      tlCharFormOpen = false;
+      rerender();
+      return;
+    }
+
+    const editTlCharBtn = event.target.closest("[data-edit-tl-char]");
+    if (editTlCharBtn) {
+      editingTlCharTarget = {
+        milestoneId: editTlCharBtn.dataset.editTlChar,
+        entityId: editTlCharBtn.dataset.tlCharEnt,
+        ownerItemId: editTlCharBtn.dataset.tlCharOwner || itemId,
+      };
+      tlCharFormOpen = true;
+      rerender();
+      return;
+    }
+
+    const delTlCharBtn = event.target.closest("[data-del-tl-char]");
+    if (delTlCharBtn) {
+      const msId = delTlCharBtn.dataset.delTlChar;
+      const entId = delTlCharBtn.dataset.tlCharEnt;
+      const ownerId = delTlCharBtn.dataset.tlCharOwner || itemId;
+      if (editingTlCharTarget?.milestoneId === msId) editingTlCharTarget = null;
+      toastMsg = "🗑️ ลบจุดเปลี่ยนพัฒนาการตัวละครแล้ว";
+      deleteEntityMilestone(ownerId, entId, msId);
       return;
     }
 
@@ -4482,10 +5550,10 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       if (!ent) return;
       const next = document.getElementById("entTarget")?.value?.trim();
       const targetToUse = editingEntityId === ent.id && next ? next : ent.target;
-      const count = globalRenameEntity(ent.source, targetToUse);
+      const count = globalRenameEntity(ent.source, targetToUse, itemId);
       toastMsg =
         count > 0
-          ? `🔁 Global Rename สำเร็จ: อัปเดต "${ent.source} → ${targetToUse}" ใน ${count} จุดทั่วทั้งกลุ่ม`
+          ? `🔁 Global Rename สำเร็จ: อัปเดต "${ent.source} → ${targetToUse}" ใน ${count} ตอนทั่วทั้งกลุ่ม`
           : `🔁 "${ent.source} → ${targetToUse}" ตรงกันทุกตอนในกลุ่มนี้แล้ว`;
       rerender();
       return;
@@ -4510,6 +5578,32 @@ function attachDelegatedHandlers(container, getCurrentContext) {
         editingDlgId = newId;
         selectedDlgId = newId;
       }
+      return;
+    }
+
+    const jumpCommitBtn = event.target.closest("[data-jump-commit-ref]");
+    if (jumpCommitBtn) {
+      const refItem = jumpCommitBtn.dataset.refItem || itemId;
+      const refPara = Math.max(0, Number(jumpCommitBtn.dataset.refPara) || 0);
+      if (refItem && refItem !== itemId) {
+        setActiveGroupItem(ctx.groupId, refItem);
+      }
+      const refData = getTranslateItemData(getState(), refItem);
+      const targetStep = (refData.finalText || refData.aiRawText || "").trim() ? 4 : 2;
+      updateTranslateUI({
+        showDialogueStudio: false,
+        showTagStudio: false,
+        activeStep: targetStep,
+        activeParaIdx: refPara,
+      });
+      requestAnimationFrame(() => {
+        const row = container.querySelector(`[data-para="${refPara}"]`);
+        if (row) {
+          row.scrollIntoView({ behavior: "smooth", block: "center" });
+          row.classList.add("is-ref-flash");
+          setTimeout(() => row.classList.remove("is-ref-flash"), 1800);
+        }
+      });
       return;
     }
 
@@ -4638,32 +5732,107 @@ function attachDelegatedHandlers(container, getCurrentContext) {
 
     const presetBtn = event.target.closest("[data-polish-preset]");
     if (presetBtn) {
-      polishCustom = presetBtn.dataset.polishPreset;
+      const pid = presetBtn.dataset.polishPreset;
+      if (selectedPolishPresets.has(pid)) {
+        selectedPolishPresets.delete(pid);
+      } else {
+        selectedPolishPresets.add(pid);
+      }
       rerender();
       return;
     }
 
-    if (event.target.closest("[data-run-polish]")) {
-      if (getState().aiBusy) return;
-      const idx = ts.activeParaIdx || 0;
-      toastMsg = isGeminiReady(getState())
-        ? `⏳ กำลังเกลาสำนวนย่อหน้า ¶${idx + 1} ด้วย ${getState().gemini.model}...`
-        : "⏳ กำลังปรับจูนจำลอง (Demo Mode)...";
+    if (event.target.closest("[data-cancel-batch-para]")) {
+      cancelBatchParaJob();
+      toastMsg = "⏹️ กำลังยกเลิกงานชุดย่อหน้า...";
       rerender();
-      runPolishParagraph(itemId, idx, {
+      return;
+    }
+
+    if (event.target.closest("[data-retrans-selected]")) {
+      if (getState().aiBusy || getState().retranslatingPara) return;
+      const srcCount = splitParagraphs(itemData.sourceText).length;
+      const totalCount = Math.max(srcCount, splitParagraphs(itemData.finalText || itemData.aiRawText).length, 1);
+      const targetIndices = getSelectedTargetIndices(getState(), totalCount).filter((i) => i < srcCount);
+      if (targetIndices.length === 0) {
+        toastMsg = "⚠️ ไม่พบข้อความต้นฉบับในย่อหน้าที่เลือก";
+        rerender();
+        return;
+      }
+      const ensureLayer =
+        ts.viewLayout === "single"
+          ? ts.singleLayer !== "final" && ts.singleLayer !== "ai_raw"
+            ? { singleLayer: "final" }
+            : {}
+          : ts.rightLayer !== "final" && ts.rightLayer !== "ai_raw"
+            ? { rightLayer: "final" }
+            : {};
+      if (Object.keys(ensureLayer).length) updateTranslateUI(ensureLayer);
+      const combinedInstruction = buildCombinedPolishInstruction();
+      if (targetIndices.length === 1) {
+        const idx = targetIndices[0];
+        toastMsg = `⏳ กำลังแปลใหม่ย่อหน้า ¶${idx + 1}...`;
+        rerender();
+        runRetranslateParagraph(itemId, idx, { instruction: combinedInstruction }).then((res) => {
+          if (getActiveItem(getState())?.id !== itemId) return;
+          toastMsg = res.message || "";
+          preserveAnchorAndRun(idx, () => rerender());
+        });
+      } else {
+        toastMsg = isGeminiReady(getState())
+          ? `⏳ กำลังแปลใหม่ ${targetIndices.length} ย่อหน้าด้วย ${getState().gemini.model}...`
+          : `⏳ กำลังแปลใหม่ ${targetIndices.length} ย่อหน้า (Demo Mode)...`;
+        rerender();
+        runRetranslateParagraphs(itemId, targetIndices, { instruction: combinedInstruction }).then((res) => {
+          if (getActiveItem(getState())?.id !== itemId) return;
+          if (res.ok && res.pending) {
+            toastMsg = res.message || "";
+            polishPending = res.pending;
+          } else {
+            toastMsg = res.message || "";
+          }
+          rerender();
+        });
+      }
+      return;
+    }
+
+    if (event.target.closest("[data-run-polish]")) {
+      if (getState().aiBusy || getState().retranslatingPara) return;
+      const totalCount = Math.max(
+        splitParagraphs(itemData.finalText || itemData.aiRawText).length,
+        splitParagraphs(itemData.sourceText).length,
+        1
+      );
+      const targetIndices = getSelectedTargetIndices(getState(), totalCount);
+      const targetLabel = formatParaIndices(targetIndices);
+      const combinedInstruction = buildCombinedPolishInstruction();
+      toastMsg = isGeminiReady(getState())
+        ? `⏳ กำลังเกลาสำนวน ${targetLabel} ด้วย ${getState().gemini.model}...`
+        : `⏳ กำลังปรับจูนจำลอง ${targetLabel} (Demo Mode)...`;
+      rerender();
+      runPolishParagraphs(itemId, targetIndices, {
         tightness: polishTight,
         mood: polishMood,
-        customInstruction: polishCustom,
+        customInstruction: combinedInstruction,
       }).then((res) => {
         if (getActiveItem(getState())?.id !== itemId) return;
         if (res.ok && res.pending) {
-          toastMsg = "";
+          toastMsg = res.message || "";
           polishPending = res.pending;
         } else {
           toastMsg = res.message || "";
         }
         rerender();
       });
+      return;
+    }
+
+    const diffCheckAllBtn = event.target.closest("[data-diff-check-all]");
+    if (diffCheckAllBtn && polishPending?.items) {
+      const checked = diffCheckAllBtn.dataset.diffCheckAll === "1";
+      for (const it of polishPending.items) it.checked = checked;
+      rerender();
       return;
     }
 
@@ -4674,11 +5843,16 @@ function attachDelegatedHandlers(container, getCurrentContext) {
     }
 
     if (event.target.closest("[data-accept-polish]")) {
-      if (polishPending) {
-        const { paraIdx, after } = polishPending;
+      if (polishPending?.items?.length) {
+        const chosen = polishPending.items.filter((it) => it.checked);
+        if (chosen.length === 0) return;
+        const isRetrans = polishPending.mode === "retranslate";
+        const updates = chosen.map((it) => ({ paraIdx: it.paraIdx, text: it.after }));
         polishPending = null;
-        toastMsg = `✅ นำฉบับที่ปรับแล้วไปแทนที่ย่อหน้า ¶${paraIdx + 1} (กด Undo ย้อนกลับได้)`;
-        applyFinalParagraph(itemId, paraIdx, after);
+        selectedParas.clear();
+        lastSelectedParaAnchor = null;
+        toastMsg = `✅ นำผลลัพธ์${isRetrans ? "แปลใหม่" : "เกลาสำนวน"}ไปใช้ ${updates.length} ย่อหน้าแล้ว (กด Undo 1 ทีคืนทั้งชุด)`;
+        applyFinalParagraphsBatch(itemId, updates, { updateRaw: isRetrans });
       }
       return;
     }
@@ -4734,6 +5908,76 @@ function attachDelegatedHandlers(container, getCurrentContext) {
     const ctx = getCurrentContext();
     if (!ctx || !ctx.itemId) return;
     const { itemId } = ctx;
+
+    if (event.target.id === "tlRelForm") {
+      event.preventDefault();
+      event.target.querySelectorAll("[data-trait-mixer]").forEach((w) => {
+        const inp = w.querySelector(".trait-mixer-input");
+        if (inp?.value?.trim()) commitTraitMixerInput(w, inp, itemId);
+      });
+      const speaker = document.getElementById("tlRelSpeaker")?.value?.trim() || "";
+      const listener = document.getElementById("tlRelListener")?.value?.trim() || "";
+      if (!speaker || !listener) {
+        toastMsg = "⚠️ กรุณาระบุชื่อผู้พูดและผู้ฟัง";
+        rerender();
+        return;
+      }
+      const wasEditing = editingTlRelId;
+      editingTlRelId = "";
+      tlRelFormOpen = false;
+      toastMsg = wasEditing
+        ? `✅ อัปเดตกฎความสัมพันธ์ "${speaker} → ${listener}" แล้ว`
+        : `✅ เพิ่มกฎความสัมพันธ์ "${speaker} → ${listener}" ลงไทม์ไลน์แล้ว`;
+      upsertRelationMilestone(itemId, {
+        id: wasEditing || undefined,
+        speaker,
+        listener,
+        fromItemId: document.getElementById("tlRelFromItem")?.value || itemId,
+        direction: document.getElementById("tlRelDir")?.value || "shift",
+        gender: document.getElementById("tlRelGender")?.value || "ไม่ระบุ",
+        relation: document.getElementById("tlRelPreset")?.value?.trim() || "",
+        selfPronoun: document.getElementById("tlRelSelf")?.value?.trim() || "",
+        addressTerm: document.getElementById("tlRelAddr")?.value?.trim() || "",
+        particle: document.getElementById("tlRelPart")?.value?.trim() || "",
+        speechStyle: document.getElementById("tlRelStyle")?.value?.trim() || "",
+        trigger: document.getElementById("tlRelTrigger")?.value?.trim() || "",
+      });
+      return;
+    }
+
+    if (event.target.id === "tlCharMsForm") {
+      event.preventDefault();
+      event.target.querySelectorAll("[data-trait-mixer]").forEach((w) => {
+        const inp = w.querySelector(".trait-mixer-input");
+        if (inp?.value?.trim()) commitTraitMixerInput(w, inp, itemId);
+      });
+      const rawVal = document.getElementById("tlCharEntId")?.value || "";
+      const [selEntId, selOwnerId] = rawVal.split("|");
+      const entId = editingTlCharTarget?.entityId || selEntId;
+      const ownerId = editingTlCharTarget?.ownerItemId || selOwnerId || itemId;
+      const traitDelta = document.getElementById("tlCharTraitDelta")?.value?.trim() || "";
+      const skillDelta = document.getElementById("tlCharSkillDelta")?.value?.trim() || "";
+      const trigger = document.getElementById("tlCharTrigger")?.value?.trim() || "";
+      if (!entId || (!traitDelta && !skillDelta && !trigger)) {
+        toastMsg = "⚠️ กรุณาระบุนิสัย ทักษะ หรือเหตุกระตุ้นอย่างน้อย 1 ช่อง";
+        rerender();
+        return;
+      }
+      const wasEditingId = editingTlCharTarget?.milestoneId || "";
+      editingTlCharTarget = null;
+      tlCharFormOpen = false;
+      toastMsg = wasEditingId ? "✅ อัปเดตจุดเปลี่ยนตัวละครแล้ว" : "✅ เพิ่มจุดเปลี่ยนตัวละครลงไทม์ไลน์แล้ว";
+      upsertEntityMilestone(ownerId, entId, {
+        id: wasEditingId || undefined,
+        fromItemId: document.getElementById("tlCharFromItem")?.value || itemId,
+        direction: document.getElementById("tlCharDir")?.value || "growth",
+        domain: document.getElementById("tlCharDomain")?.value || "trait",
+        traitDelta,
+        skillDelta,
+        trigger,
+      });
+      return;
+    }
 
     if (event.target.id === "relPresetForm") {
       event.preventDefault();
@@ -4816,7 +6060,7 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       const defaultStyle = categoryId === "char" ? document.getElementById("entDefaultStyle")?.value?.trim() || "" : "";
       const preferences = categoryId === "char" ? document.getElementById("entPreferences")?.value?.trim() || "" : "";
       const aliases = document.getElementById("entAliases")?.value?.trim() || "";
-      const scope = document.getElementById("entScope")?.value || "chapter";
+      const scope = document.getElementById("entScope")?.value || "group";
       const caseSensitive = Boolean(document.getElementById("entCaseSensitive")?.checked);
       if (!source || !target) return;
       const wasEditing = editingEntityId;
@@ -4827,21 +6071,26 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       toastMsg = wasEditing
         ? `✅ อัปเดต Tag "${source} → ${target}" แล้ว`
         : `✅ เพิ่ม Tag "${source} → ${target}"${scope === "group" ? " (ทั้งกลุ่ม)" : ""} แล้ว`;
-      upsertEntityTag(itemId, {
-        id: wasEditing || undefined,
-        source,
-        target,
-        categoryId,
-        note,
-        gender,
-        defaultSelfPronoun,
-        defaultParticle,
-        defaultStyle,
-        preferences,
-        aliases,
-        scope,
-        caseSensitive,
-      });
+      const amendBase = Boolean(document.getElementById("entAmendBase")?.checked);
+      upsertEntityTag(
+        itemId,
+        {
+          id: wasEditing || undefined,
+          source,
+          target,
+          categoryId,
+          note,
+          gender,
+          defaultSelfPronoun,
+          defaultParticle,
+          defaultStyle,
+          preferences,
+          aliases,
+          scope,
+          caseSensitive,
+        },
+        { amendBase, refParaIdx: getState().translateState?.activeParaIdx ?? null }
+      );
     }
   });
 
@@ -4870,6 +6119,10 @@ function attachDelegatedHandlers(container, getCurrentContext) {
     }
 
     if (event.target.id === "fullSourceEditor") {
+      const nextCount = splitParagraphs(event.target.value).length;
+      for (const n of [...selectedParas]) {
+        if (n >= nextCount) selectedParas.delete(n);
+      }
       updateChapterSource(itemId, event.target.value);
       return;
     }
@@ -4962,11 +6215,11 @@ function attachDelegatedHandlers(container, getCurrentContext) {
         const saved = findBookDialogueProfile(state, nextSpeaker, nextListener, itemId);
         if (saved) {
           if (saved.fromMilestone) {
-            if (saved.relation) patch.relation = saved.relation;
-            if (saved.selfPronoun) patch.selfPronoun = saved.selfPronoun;
-            if (saved.addressTerm) patch.addressTerm = saved.addressTerm;
-            if (saved.particle) patch.particle = saved.particle;
-            if (saved.speechStyle !== undefined) patch.speechStyle = saved.speechStyle;
+            patch.relation = saved.relation || "";
+            patch.selfPronoun = saved.selfPronoun || "";
+            patch.addressTerm = saved.addressTerm || "";
+            patch.particle = saved.particle || "";
+            patch.speechStyle = saved.speechStyle || "";
           } else if (!cur?.speechStyle && saved.speechStyle) {
             patch.speechStyle = saved.speechStyle;
           }
@@ -4974,6 +6227,15 @@ function attachDelegatedHandlers(container, getCurrentContext) {
         }
       }
       updateDialogueCard(itemId, dlgId, patch);
+      return;
+    }
+
+    if (event.target.dataset.diffToggle !== undefined) {
+      const idx = Number(event.target.dataset.diffToggle);
+      if (polishPending?.items?.[idx]) {
+        polishPending.items[idx].checked = event.target.checked;
+        rerender();
+      }
       return;
     }
 
@@ -4987,7 +6249,11 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       const paras = splitParagraphs(itemData.sourceText);
       while (paras.length <= idx) paras.push("");
       paras[idx] = event.target.value.trim();
-      updateChapterSource(itemId, paras.filter(Boolean).join("\n\n"));
+      const filteredParas = paras.filter(Boolean);
+      for (const n of [...selectedParas]) {
+        if (n >= filteredParas.length) selectedParas.delete(n);
+      }
+      updateChapterSource(itemId, filteredParas.join("\n\n"));
     }
   });
 
@@ -5110,13 +6376,22 @@ export function renderTranslateView(container, state) {
     editingRelPresetId = "";
     editingStylePresetId = "";
     tagStudioTab = "list";
+    tagCommitSourceFilter = "";
     tagDrawerOpen = false;
     catFormOpen = false;
     relFormOpen = false;
     styleFormOpen = false;
-    dlgStudioTab = "cards";
+    tlRelFormOpen = false;
+    editingTlRelId = "";
+    tlCharFormOpen = false;
+    editingTlCharTarget = null;
+    if (!state.translateState.showDialogueStudio) {
+      dlgStudioTab = "cards";
+    }
     activeCombo = null;
     activeMixerKey = "";
+    selectedParas.clear();
+    lastSelectedParaAnchor = null;
     polishPending = null;
     showExportPanel = false;
     lastClearedSource = null;

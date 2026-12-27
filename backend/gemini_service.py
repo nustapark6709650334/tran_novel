@@ -76,18 +76,43 @@ def _text_contains_term(text_lower: str, term: str) -> bool:
 
 
 def _filter_dialogues_for_batch(
-    batch_text: str, dialogues: list[dict[str, Any]]
+    batch_text: str,
+    dialogues: list[dict[str, Any]],
+    entities: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     if not dialogues:
         return []
     low = batch_text.lower()
+    char_terms: dict[str, list[str]] = {}
+    for ent in entities or []:
+        if str(ent.get("categoryId", "")).strip() != "char":
+            continue
+        src = str(ent.get("source", "")).strip()
+        tgt = str(ent.get("target", "")).strip()
+        aliases_raw = str(ent.get("aliases", "")).strip()
+        terms = [t for t in [src, tgt] + ([a.strip() for a in aliases_raw.split(",") if a.strip()] if aliases_raw else []) if t]
+        for t in terms:
+            char_terms[t.lower()] = terms
+
+    def _name_in_text(name: str) -> bool:
+        clean = (name or "").strip()
+        if not clean:
+            return False
+        candidates = char_terms.get(clean.lower()) or [clean]
+        return any(_text_contains_term(low, c) for c in candidates)
+
     matched: list[dict[str, Any]] = []
     for dlg in dialogues:
         quote = str(dlg.get("quote", "")).strip().lower()
         speaker = str(dlg.get("speaker", "")).strip()
+        listener = str(dlg.get("listener", "")).strip()
         snippet = quote[:40] if quote else ""
-        if (snippet and snippet in low) or (speaker and _text_contains_term(low, speaker)):
+        if snippet and snippet in low:
             matched.append(dlg)
+            continue
+        if speaker and _name_in_text(speaker):
+            if not listener or listener == "?" or _name_in_text(listener):
+                matched.append(dlg)
     return matched
 
 
@@ -121,25 +146,27 @@ def _filter_entities_for_batch(
 
 
 def parse_trait_tokens(raw: Any) -> list[tuple[str, str]]:
-    """Parse signed trait formula strings (e.g. '+สุขุม +อบอุ่น -พูดหยาบ') or legacy unsigned strings."""
+    """Parse signed trait formula strings (e.g. '+สุขุม +อบอุ่น -พูดหยาบ ~ขี้อาย') or legacy unsigned strings."""
     if not raw:
         return []
     tokens: list[tuple[str, str]] = []
     if isinstance(raw, list):
         for item in raw:
             if isinstance(item, dict):
-                label = str(item.get("label", "")).strip().lstrip("+-").strip()
+                label = str(item.get("label", "")).strip().lstrip("+-~").strip()
                 if label:
-                    tokens.append(("-" if item.get("sign") == "-" else "+", label))
+                    raw_sign = item.get("sign")
+                    sign = "~" if raw_sign == "~" else ("-" if raw_sign == "-" else "+")
+                    tokens.append((sign, label))
             else:
                 tokens.extend(parse_trait_tokens(str(item)))
     else:
         text = str(raw).strip()
         if not text:
             return []
-        has_signed = bool(re.search(r"(?:^|[\s,])([+-])\s*[^+\-\s,]", text))
+        has_signed = bool(re.search(r"(?:^|[\s,])([+-~])\s*[^+\-~\s,]", text))
         if has_signed:
-            parts = [p.strip() for p in re.split(r",|\s+(?=[+-][^+\-\s,])", text) if p.strip()]
+            parts = [p.strip() for p in re.split(r",|\s+(?=[+-~][^+\-~\s,])", text) if p.strip()]
             for idx, part in enumerate(parts):
                 if part.startswith("+"):
                     label = part[1:].strip()
@@ -149,6 +176,10 @@ def parse_trait_tokens(raw: Any) -> list[tuple[str, str]]:
                     label = part[1:].strip()
                     if label:
                         tokens.append(("-", label))
+                elif part.startswith("~"):
+                    label = part[1:].strip()
+                    if label:
+                        tokens.append(("~", label))
                 elif idx == 0 and re.search(r"\s", part):
                     for word in [w.strip() for w in part.split() if w.strip()]:
                         tokens.append(("+", word))
@@ -169,14 +200,20 @@ def parse_trait_tokens(raw: Any) -> list[tuple[str, str]]:
 
 
 def _split_pos_neg(raw: Any) -> tuple[list[str], list[str]]:
-    pos: list[str] = []
-    neg: list[str] = []
+    pos: dict[str, str] = {}
+    neg: dict[str, str] = {}
     for sign, label in parse_trait_tokens(raw):
-        if sign == "-":
-            neg.append(label)
+        key = label.lower()
+        if sign == "~":
+            pos.pop(key, None)
+            neg.pop(key, None)
+        elif sign == "-":
+            pos.pop(key, None)
+            neg[key] = label
         else:
-            pos.append(label)
-    return pos, neg
+            neg.pop(key, None)
+            pos[key] = label
+    return list(pos.values()), list(neg.values())
 
 
 def _format_used_traits_block(
@@ -200,7 +237,9 @@ def _format_used_traits_block(
     seen: set[str] = set()
 
     def collect(raw_val: Any) -> None:
-        for _sign, label in parse_trait_tokens(raw_val):
+        for sign, label in parse_trait_tokens(raw_val):
+            if sign == "~":
+                continue
             key = label.lower()
             if key in catalog_map and key not in seen:
                 seen.add(key)
@@ -538,7 +577,7 @@ async def scan_entities_and_dialogues(
         raise GeminiError(400, "ยังไม่มีข้อความต้นฉบับสำหรับสแกน")
 
     chosen_model = resolve_model(model)
-    truncated = len(source_text) > 18000
+    truncated = len(source_text) > 65000
     system_instruction = (
         "You are an expert literary translator preparing a glossary and dialogue sheet "
         "for translating an English or Japanese novel into natural Thai. "
@@ -581,7 +620,7 @@ async def scan_entities_and_dialogues(
 }}
 
 ต้นฉบับ:
-{source_text[:18000]}"""
+{source_text[:65000]}"""
 
     raw = await call_gemini(
         prompt=prompt,
@@ -648,7 +687,7 @@ async def scan_entities_and_dialogues(
     if not summary:
         summary = f"สแกนด้วย {chosen_model} พบคำเฉพาะใหม่ {len(clean_entities)} คำ และบทพูด {len(clean_dialogues)} ประโยค"
     if truncated:
-        summary = f"{summary} (หมายเหตุ: สแกนช่วง 18,000 ตัวอักษรแรกของตอนยาว)"
+        summary = f"{summary} (หมายเหตุ: สแกนช่วง 65,000 ตัวอักษรแรกของตอนยาว)"
 
     return {
         "entities": clean_entities,
@@ -682,7 +721,7 @@ async def _translate_batch(
     trait_catalog: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     batch_text = "\n\n".join(batch)
-    batch_dialogues = _filter_dialogues_for_batch(batch_text, dialogues)
+    batch_dialogues = _filter_dialogues_for_batch(batch_text, dialogues, entities)
     batch_entities = _filter_entities_for_batch(batch_text, entities, batch_dialogues)
     entities_block = _format_entities_block(batch_entities)
     dialogues_block = _format_dialogues_block(batch_dialogues, entities)
@@ -912,7 +951,7 @@ async def retranslate_single_paragraph(
         raise GeminiError(400, "ไม่พบข้อความต้นฉบับสำหรับย่อหน้านี้")
 
     chosen_model = resolve_model(model)
-    matched_dialogues = _filter_dialogues_for_batch(clean_source, dialogues)
+    matched_dialogues = _filter_dialogues_for_batch(clean_source, dialogues, entities)
     matched_entities = _filter_entities_for_batch(clean_source, entities, matched_dialogues)
     entities_block = _format_entities_block(matched_entities)
     dialogues_block = _format_dialogues_block(matched_dialogues, entities)
@@ -1032,3 +1071,204 @@ async def polish_paragraph(
         "after": guard["text"],
         "model": chosen_model,
     }
+
+
+async def polish_paragraphs_batch(
+    items: list[dict[str, Any]],
+    tightness: int,
+    mood: int,
+    custom_instruction: str,
+    entities: list[dict[str, Any]],
+    api_key: str,
+    model: str | None = None,
+) -> dict[str, Any]:
+    clean_items = [
+        {
+            "paraIndex": int(it.get("paraIndex", i)),
+            "beforeText": str(it.get("beforeText", "")).strip(),
+            "sourcePara": str(it.get("sourcePara", "")).strip(),
+        }
+        for i, it in enumerate(items or [])
+        if isinstance(it, dict) and str(it.get("beforeText", "")).strip()
+    ]
+    if not clean_items:
+        raise GeminiError(400, "ยังไม่มีข้อความในย่อหน้าที่เลือกสำหรับปรับจูน")
+    if len(clean_items) > 20:
+        raise GeminiError(400, "ส่งเกลาได้สูงสุดครั้งละ 20 ย่อหน้า")
+
+    chosen_model = resolve_model(model)
+    combined_text = "\n\n".join(
+        f"{it['sourcePara']}\n{it['beforeText']}" for it in clean_items
+    )
+    matched_entities = _filter_entities_for_batch(combined_text, entities, [])
+    tight_desc = (
+        "กระชับ ฉับไว ตัดคำฟุ่มเฟือย"
+        if tightness < 40
+        else "บรรยายละเอียด เห็นภาพชัดขึ้น"
+        if tightness > 65
+        else "สมดุลระหว่างความกระชับและภาพพจน์"
+    )
+    mood_desc = (
+        "ละมุน นุ่มนวล อบอุ่น"
+        if mood < 40
+        else "เข้มข้น ดิบ ดุดัน"
+        if mood > 65
+        else "เป็นกลางตรงตามต้นฉบับ"
+    )
+    custom_line = custom_instruction.strip() or "เกลาให้เป็นภาษาไทยที่อ่านลื่น ไม่ติดกลิ่นแปล"
+    payload_list = [
+        {
+            "para": it["paraIndex"] + 1,
+            "source": it["sourcePara"],
+            "current": it["beforeText"],
+        }
+        for it in clean_items
+    ]
+    system_instruction = (
+        "คุณคือบรรณาธิการนิยายภาษาไทยมืออาชีพ หน้าที่ของคุณคือเกลาสำนวนชุดย่อหน้าที่กำหนดแบบ 1:1 "
+        "โดยรักษาความหมาย เหตุการณ์ ลำดับย่อหน้า และชื่อเฉพาะในตาราง Glossary ให้ครบถ้วน "
+        "และทำให้จังหวะภาษาระหว่างย่อหน้าต่อเนื่องลื่นไหล "
+        "ตอบกลับเป็น JSON array ของ string เท่านั้น ห้ามมีคำอธิบายเพิ่มเติม"
+    )
+    prompt = f"""ตารางคำเฉพาะบังคับ (ห้ามเปลี่ยนชื่อ):
+{_format_entities_block(matched_entities)}
+
+แนวทางการปรับจูน:
+- ความกระชับ ({tightness}%): {tight_desc}
+- น้ำเสียง/อารมณ์ ({mood}%): {mood_desc}
+- คำสั่งเพิ่มเติม: {custom_line}
+
+เกลาข้อความทั้งหมด {len(clean_items)} ย่อหน้าต่อไปนี้ โดยคืนค่าเป็น JSON array ที่มีสมาชิก {len(clean_items)} ข้อเป๊ะๆ (1 ข้อต่อ 1 ย่อหน้า ตามลำดับ):
+{json.dumps(payload_list, ensure_ascii=False, indent=2)}"""
+
+    raw = await call_gemini(
+        prompt=prompt,
+        system_instruction=system_instruction,
+        api_key=api_key,
+        model=chosen_model,
+        json_mode=True,
+        timeout=120.0,
+    )
+    try:
+        parsed = _extract_json_block(raw)
+    except json.JSONDecodeError as exc:
+        raise GeminiError(502, "Gemini คืนรูปแบบข้อมูลผิดพลาดในการเกลาหลายย่อหน้า กรุณาลองอีกครั้ง") from exc
+
+    if isinstance(parsed, dict):
+        parsed = parsed.get("results") or parsed.get("paragraphs") or parsed.get("translations") or []
+    if not isinstance(parsed, list):
+        raise GeminiError(502, "ผลลัพธ์การเกลาหลายย่อหน้าไม่ใช่รายการข้อความ กรุณาลองอีกครั้ง")
+
+    outputs = [str(x).strip() for x in parsed]
+    while len(outputs) < len(clean_items):
+        outputs.append(clean_items[len(outputs)]["beforeText"])
+    if len(outputs) > len(clean_items):
+        tail = " ".join(outputs[len(clean_items) - 1 :])
+        outputs = outputs[: len(clean_items) - 1] + [tail]
+
+    results = []
+    for it, after_raw in zip(clean_items, outputs):
+        guard = apply_regex_guard(after_raw or it["beforeText"], entities)
+        results.append(
+            {
+                "paraIndex": it["paraIndex"],
+                "before": it["beforeText"],
+                "after": guard["text"],
+            }
+        )
+    return {"results": results, "model": chosen_model}
+
+
+async def retranslate_paragraphs_batch(
+    items: list[dict[str, Any]],
+    language: str,
+    entities: list[dict[str, Any]],
+    dialogues: list[dict[str, Any]],
+    api_key: str,
+    model: str | None = None,
+    trait_catalog: list[dict[str, Any]] | None = None,
+    prev_context: list[str] | None = None,
+    next_source_hint: str = "",
+    instruction: str = "",
+) -> dict[str, Any]:
+    clean_items = [
+        {
+            "paraIndex": int(it.get("paraIndex", i)),
+            "sourcePara": str(it.get("sourcePara", "")).strip(),
+        }
+        for i, it in enumerate(items or [])
+        if isinstance(it, dict) and str(it.get("sourcePara", "")).strip()
+    ]
+    if not clean_items:
+        raise GeminiError(400, "ไม่พบข้อความต้นฉบับสำหรับย่อหน้าที่เลือก")
+    if len(clean_items) > 20:
+        raise GeminiError(400, "ส่งแปลใหม่ได้สูงสุดครั้งละ 20 ย่อหน้า")
+
+    chosen_model = resolve_model(model)
+    combined_source = "\n\n".join(it["sourcePara"] for it in clean_items)
+    matched_dialogues = _filter_dialogues_for_batch(combined_source, dialogues, entities)
+    matched_entities = _filter_entities_for_batch(combined_source, entities, matched_dialogues)
+    entities_block = _format_entities_block(matched_entities)
+    dialogues_block = _format_dialogues_block(matched_dialogues, entities)
+    used_traits_block = _format_used_traits_block(matched_entities, matched_dialogues, trait_catalog)
+    traits_section = (
+        f"\nพจนานุกรมแม่สีนิสัยที่ใช้ในชุดย่อหน้านี้:\n{used_traits_block}\n"
+        if used_traits_block
+        else ""
+    )
+    prev_list = [str(p).strip() for p in (prev_context or []) if str(p).strip()][-2:]
+    context_block = "\n\n".join(prev_list) if prev_list else "(ไม่มีบริบทก่อนหน้า)"
+    next_hint = (next_source_hint or "").strip()[:160]
+    next_section = f"\nตัวอย่างต้นฉบับย่อหน้าถัดไป (ใช้ดูความต่อเนื่องเท่านั้น ห้ามแปล):\n{next_hint}\n" if next_hint else ""
+    extra_line = f"\nคำสั่งเพิ่มเติมจากผู้ใช้:\n{instruction.strip()}\n" if (instruction or "").strip() else ""
+    batch_list = [it["sourcePara"] for it in clean_items]
+
+    prompt = f"""ภาษาต้นทาง: {language}
+
+ตารางคำเฉพาะบังคับ (Glossary):
+{entities_block}
+
+กฎคู่สนทนาและสรรพนาม:
+{dialogues_block}
+{traits_section}
+บริบทย่อหน้าก่อนหน้า (ใช้เพื่อคุมน้ำเสียงและความต่อเนื่อง ห้ามแปลซ้ำ):
+{context_block}
+{next_section}{extra_line}
+แปลย่อหน้าต่อไปนี้ทั้งหมด {len(batch_list)} ย่อหน้า เป็นภาษาไทย โดยคืนค่าเป็น JSON array ที่มีสมาชิก {len(batch_list)} ข้อเป๊ะๆ (1 ข้อต่อ 1 ย่อหน้า ตามลำดับ):
+{json.dumps(batch_list, ensure_ascii=False, indent=2)}"""
+
+    raw = await call_gemini(
+        prompt=prompt,
+        system_instruction=_TRANSLATION_SYSTEM_INSTRUCTION,
+        api_key=api_key,
+        model=chosen_model,
+        json_mode=True,
+        timeout=120.0,
+    )
+    try:
+        parsed = _extract_json_block(raw)
+    except json.JSONDecodeError as exc:
+        raise GeminiError(502, "Gemini คืนรูปแบบข้อมูลผิดพลาดในการแปลใหม่หลายย่อหน้า กรุณาลองอีกครั้ง") from exc
+
+    if isinstance(parsed, dict):
+        parsed = parsed.get("translations") or parsed.get("paragraphs") or parsed.get("results") or []
+    if not isinstance(parsed, list):
+        raise GeminiError(502, "ผลลัพธ์การแปลใหม่ไม่ใช่รายการย่อหน้า กรุณาลองอีกครั้ง")
+
+    outputs = [str(x).strip() for x in parsed]
+    while len(outputs) < len(clean_items):
+        outputs.append("(แปลไม่ครบ — กรุณากดแปลซ้ำ)")
+    if len(outputs) > len(clean_items):
+        tail = " ".join(outputs[len(clean_items) - 1 :])
+        outputs = outputs[: len(clean_items) - 1] + [tail]
+
+    results = []
+    for it, text_raw in zip(clean_items, outputs):
+        guard = apply_regex_guard(text_raw, entities)
+        results.append(
+            {
+                "paraIndex": it["paraIndex"],
+                "text": guard["text"],
+            }
+        )
+    return {"results": results, "model": chosen_model}

@@ -177,8 +177,8 @@ export function buildLongDemoChapter() {
         ],
       },
       { id: "el_4", source: "Whispering Pinewood", target: "ป่าสนกระซิบ", categoryId: "place", note: "ป่านอกประตูเหนือ บรรยากาศลึกลับเงียบสงัด", scope: "group" },
-      { id: "el_5", source: "Wooden Staff", target: "คทาไม้เก่า", categoryId: "skill", note: "อาวุธเริ่มต้น", scope: "chapter" },
-      { id: "el_6", source: "Brass Compass", target: "เข็มทิศทองเหลือง", categoryId: "skill", note: "ของดูต่างหน้าปู่", scope: "chapter" },
+      { id: "el_5", source: "Wooden Staff", target: "คทาไม้เก่า", categoryId: "skill", note: "อาวุธเริ่มต้น", scope: "group" },
+      { id: "el_6", source: "Brass Compass", target: "เข็มทิศทองเหลือง", categoryId: "skill", note: "ของดูต่างหน้าปู่", scope: "group" },
     ],
     dialogues: [
       {
@@ -190,7 +190,7 @@ export function buildLongDemoChapter() {
         relation: "น้อง → พี่ชาย",
         speechStyle: "+ขี้อ้อน +อ่อนโยน -ทางการ",
         selfPronoun: "หนู",
-        addressTerm: "bro → พี่ชาย",
+        addressTerm: "พี่ชาย",
         particle: "คะ / ค่ะ",
       },
       {
@@ -214,7 +214,7 @@ export function buildLongDemoChapter() {
         relation: "น้อง → พี่ชาย",
         speechStyle: "+ขี้อ้อน +ร่าเริง -ทางการ",
         selfPronoun: "หนู",
-        addressTerm: "bro → พี่ชาย",
+        addressTerm: "พี่ชาย",
         particle: "คะ / ค่ะ",
       },
     ],

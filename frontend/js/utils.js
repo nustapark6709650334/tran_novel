@@ -189,10 +189,10 @@ export function parseTraitTokens(raw) {
   } else {
     const str = String(raw).trim();
     if (!str) return [];
-    const hasSignedPrefix = /(?:^|[\s,])([+-])\s*[^+-\s,]/.test(str);
+    const hasSignedPrefix = /(?:^|[\s,])([+-~])\s*[^+-~\s,]/.test(str);
     if (hasSignedPrefix) {
       const parts = str
-        .split(/,|\s+(?=[+-][^+\-\s,])/)
+        .split(/,|\s+(?=[+-~][^+\-~\s,])/)
         .map((s) => s.trim())
         .filter(Boolean);
       parts.forEach((part, idx) => {
@@ -202,6 +202,9 @@ export function parseTraitTokens(raw) {
         } else if (part.startsWith("-")) {
           const label = part.slice(1).trim();
           if (label) rawTokens.push({ sign: "-", label });
+        } else if (part.startsWith("~")) {
+          const label = part.slice(1).trim();
+          if (label) rawTokens.push({ sign: "~", label });
         } else if (idx === 0 && /\s/.test(part)) {
           // Unsigned leading legacy words before a signed token, e.g. "สุขุม อบอุ่น -พูดหยาบ"
           for (const word of part.split(/\s+/).map((w) => w.trim()).filter(Boolean)) {
@@ -241,6 +244,7 @@ export function formatTraitTokens(tokens) {
  * Resolves a base trait formula with sequential delta formulas (e.g. from character milestones).
  * Rule: "-X" removes an existing "+X" into `removed`; if "+X" was not present, "-X" becomes an
  * active negative constraint in `negative`. "+X" always activates X and clears any prior "-X".
+ * "~X" neutralizes X completely (removes from both positive and negative).
  */
 export function resolveTraitFormula(baseRaw, deltaRaws = []) {
   const posMap = new Map();
@@ -252,6 +256,9 @@ export function resolveTraitFormula(baseRaw, deltaRaws = []) {
     if (sign === "-") {
       posMap.delete(key);
       negMap.set(key, label);
+    } else if (sign === "~") {
+      posMap.delete(key);
+      negMap.delete(key);
     } else {
       negMap.delete(key);
       posMap.set(key, label);
@@ -265,6 +272,12 @@ export function resolveTraitFormula(baseRaw, deltaRaws = []) {
         posMap.set(key, label);
         negMap.delete(key);
         removedMap.delete(key);
+      } else if (sign === "~") {
+        if (posMap.has(key) || negMap.has(key)) {
+          posMap.delete(key);
+          negMap.delete(key);
+          removedMap.set(key, label);
+        }
       } else {
         if (posMap.has(key)) {
           posMap.delete(key);
@@ -285,4 +298,45 @@ export function resolveTraitFormula(baseRaw, deltaRaws = []) {
   ].join(" ");
 
   return { positive, negative, removed, formatted };
+}
+
+/**
+ * Computes an order-independent signed delta between two trait formulas.
+ * Uses "+X" (added positive), "-X" (removed positive / added negative), "~X" (cleared negative).
+ */
+export function computeTraitDelta(beforeRaw, afterRaw) {
+  const before = resolveTraitFormula(beforeRaw);
+  const after = resolveTraitFormula(afterRaw);
+  const beforePos = new Map(before.positive.map((l) => [l.toLowerCase(), l]));
+  const beforeNeg = new Map(before.negative.map((l) => [l.toLowerCase(), l]));
+  const afterPos = new Map(after.positive.map((l) => [l.toLowerCase(), l]));
+  const afterNeg = new Map(after.negative.map((l) => [l.toLowerCase(), l]));
+
+  const deltaTokens = [];
+  for (const [k, label] of afterPos) {
+    if (!beforePos.has(k)) deltaTokens.push({ sign: "+", label });
+  }
+  for (const [k, label] of beforePos) {
+    if (!afterPos.has(k) && !afterNeg.has(k)) deltaTokens.push({ sign: "-", label });
+  }
+  for (const [k, label] of afterNeg) {
+    if (!beforeNeg.has(k)) deltaTokens.push({ sign: "-", label });
+  }
+  for (const [k, label] of beforeNeg) {
+    if (!afterNeg.has(k) && !afterPos.has(k)) deltaTokens.push({ sign: "~", label });
+  }
+
+  const isSame =
+    beforePos.size === afterPos.size &&
+    beforeNeg.size === afterNeg.size &&
+    [...beforePos.keys()].every((k) => afterPos.has(k)) &&
+    [...beforeNeg.keys()].every((k) => afterNeg.has(k));
+
+  return {
+    isSame,
+    deltaTokens,
+    deltaFormatted: deltaTokens.map((t) => `${t.sign}${t.label}`).join(" "),
+    beforeFormatted: before.formatted,
+    afterFormatted: after.formatted,
+  };
 }

@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "light dark";
+    } catch {}
+  </script>
+  <title>AI Novel Translator</title>
+  <link rel="stylesheet" href="./styles/theme.css?v=1" />
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <div id="sidebarScrim" class="sidebar-scrim" aria-hidden="true"></div>
+
+    <!-- Left Sidebar (Chrome-style auto-collapse) -->
+    <aside class="sidebar" aria-label="รายการเรื่องและตอนที่แปล">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">🌐</div>
+        <div class="brand-text sidebar-expand-only">
+          <strong>AI Novel Translator</strong>
+          <span>แปลนิยาย EN/JP → TH</span>
+        </div>
+        <button id="sidebarPinBtn" type="button" class="pin-btn sidebar-expand-only" aria-pressed="false" title="คลิกเพื่อตรึงแถบเมนูค้างไว้" aria-label="ตรึงแถบเมนูค้างไว้">
+          <svg class="icon-expand" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 7l4 5-4 5"></path>
+            <path d="M12 6h7"></path>
+            <path d="M12 12h7"></path>
+            <path d="M12 18h7"></path>
+          </svg>
+          <svg class="icon-collapse" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 7l-4 5 4 5"></path>
+            <path d="M12 6h7"></path>
+            <path d="M12 12h7"></path>
+            <path d="M12 18h7"></path>
+          </svg>
+        </button>
+      </div>
+
+      <div class="sidebar-section chapter-explorer">
+        <button id="backToShelfBtn" type="button" class="back-to-shelf-btn sidebar-expand-only" hidden>
+          <span>← 📚 ชั้นหนังสือทั้งหมด</span>
+        </button>
+
+        <div class="chapter-head">
+          <div class="rail-row" title="รายการในเรื่องปัจจุบัน">
+            <span class="rail-icon" aria-hidden="true">📑</span>
+            <span class="sidebar-label sidebar-expand-only"><span id="sidebarListTitle">ชั้นหนังสือ</span> <span class="sidebar-count-wrap">(<span id="sidebarItemCount">0</span>)</span></span>
+          </div>
+          <button id="toggleNewGroupBtn" type="button" class="mini-text-btn sidebar-expand-only" title="เพิ่มเรื่องหรือตอนใหม่" aria-expanded="false">+ เรื่อง</button>
+        </div>
+
+        <form id="newGroupForm" class="new-group-form sidebar-expand-only" hidden>
+          <input id="newGroupNameInput" type="text" class="chapter-search" placeholder="ชื่อเรื่องใหม่..." aria-label="ชื่อเรื่องใหม่" required />
+          <div class="new-group-row">
+            <select id="newGroupTagSelect" class="group-tag-select" aria-label="ภาษาต้นฉบับ">
+              <option value="EN">EN</option>
+              <option value="JP">JP</option>
+              <option value="AUTO">Auto (หลายภาษา)</option>
+            </select>
+            <button type="submit" class="btn primary mini-submit">สร้าง</button>
+            <button id="cancelNewGroupBtn" type="button" class="btn ghost mini-submit">ยกเลิก</button>
+          </div>
+        </form>
+
+        <div class="sidebar-expand-only chapter-controls">
+          <input id="sidebarSearchInput" type="search" class="chapter-search" placeholder="ค้นหาชื่อเรื่อง..." aria-label="ค้นหาเรื่องหรือตอนที่แปล" />
+          <div id="sidebarItemList" class="chapter-list" aria-label="รายการเรื่องและตอนที่แปล"></div>
+        </div>
+      </div>
+
+      <div class="sidebar-bottom">
+        <button id="trashBtn" type="button" class="trash-nav-btn" aria-haspopup="dialog" aria-controls="trashDialog" title="ถังขยะ (เก็บไว้ 60 วัน)">
+          <span class="rail-icon" aria-hidden="true">🗑️</span>
+          <span class="nav-label">ถังขยะ (2 เดือน)</span>
+          <span id="trashCount" class="nav-meta">0</span>
+        </button>
+
+        <div class="sidebar-footer" title="Local Storage + FastAPI Gemini Backend">
+          <div class="rail-row">
+            <span class="rail-icon" aria-hidden="true">💾</span>
+            <span class="sidebar-label sidebar-expand-only" style="padding: 0;">Local Storage + FastAPI</span>
+          </div>
+          <code class="sidebar-expand-only">AI Novel Translator</code>
+        </div>
+      </div>
+      <div id="sidebarResizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="ลากเพื่อปรับความกว้างแถบซ้าย" title="ลากเพื่อปรับความกว้างแถบซ้าย"></div>
+    </aside>
+
+    <!-- Single-Mode Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="menuToggleBtn" type="button" class="menu-toggle" aria-label="เปิด/ปิดเมนู">☰</button>
+        <div class="top-brand" aria-hidden="true">A</div>
+        <nav class="top-tabs" aria-label="เมนูหลัก">
+          <button id="topBrandTitleBtn" type="button" class="top-tab active" aria-current="page">
+            <span aria-hidden="true">🌐</span>
+            <span class="tab-label">AI Novel Translator</span>
+          </button>
+          <button id="topShelfToggleBtn" type="button" class="top-tab">
+            <span aria-hidden="true">📚</span>
+            <span class="tab-label">ชั้นหนังสือ</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <button id="geminiStatusBtn" type="button" class="status-pill" aria-haspopup="dialog" aria-controls="geminiDialog">
+          <span id="geminiDot" class="dot offline" aria-hidden="true"></span>
+          <span id="geminiLabel">Gemini · Demo Mode</span>
+        </button>
+
+        <span id="autosaveBadge" class="autosave-badge" aria-live="polite">
+          <span>●</span>
+          <span id="autosaveText">บันทึกอัตโนมัติแล้ว</span>
+        </span>
+
+        <button id="topSearchBtn" type="button" class="icon-btn" title="ค้นหาข้อความหรือ Tag ในตอนนี้ (⌘K / Ctrl+K)" aria-label="ค้นหาข้อความหรือ Tag">
+          <span aria-hidden="true">🔍</span>
+        </button>
+
+        <button id="themeToggleBtn" type="button" class="icon-btn theme-toggle" aria-label="สลับโหมดสี">
+          <span class="icon-to-dark" aria-hidden="true">🌙</span>
+          <span class="icon-to-light" aria-hidden="true">☀️</span>
+          <span class="visually-hidden">สลับระหว่างโหมดสว่างและโหมดมืด</span>
+        </button>
+
+        <button id="settingsBtn" type="button" class="icon-btn" aria-haspopup="dialog" aria-controls="settingsDialog" title="ตั้งค่าธีมและภาษา" aria-label="ตั้งค่าธีมและภาษา">
+          <span aria-hidden="true">⚙️</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main View -->
+    <main id="mainContent" class="main-content"></main>
+  </div>
+
+  <!-- Gemini API Settings Modal -->
+  <dialog id="geminiDialog" closedby="any" aria-labelledby="geminiDialogTitle">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h2 id="geminiDialogTitle">✨ ตั้งค่าการเชื่อมต่อ Google Gemini API</h2>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" aria-label="ปิดหน้าต่าง">✕</button>
+        </form>
+      </div>
+
+      <div id="geminiDialogStatus" class="dialog-status">
+        <span id="geminiDialogDot" class="dot offline" aria-hidden="true"></span>
+        <span id="geminiDialogStatusText">โหมดสาธิต (Demo Mode) — ยังไม่ได้ตั้งค่า API Key</span>
+      </div>
+
+      <div class="field">
+        <label for="geminiApiKeyInput">Gemini API Key (ไม่บังคับหากใส่ในไฟล์ .env แล้ว)</label>
+        <input id="geminiApiKeyInput" type="password" class="input" placeholder="AIza..." autocomplete="off" />
+        <small>ขอคีย์ฟรีได้ที่ <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a> — คีย์จะถูกเก็บไว้เฉพาะในเบราว์เซอร์ของคุณ (<code>localStorage</code>) และส่งไปยัง FastAPI ในเครื่องเท่านั้น</small>
+      </div>
+
+      <div class="field">
+        <label for="geminiModelSelect">โมเดล Gemini เริ่มต้น</label>
+        <select id="geminiModelSelect" class="select">
+          <option value="gemini-2.5-flash">gemini-2.5-flash — เร็ว ประหยัด เหมาะกับงานแปลหลัก</option>
+          <option value="gemini-2.5-pro">gemini-2.5-pro — สำนวนละเอียด เหมาะกับเกลาภาษา</option>
+        </select>
+      </div>
+
+      <div id="geminiTestResult" class="inline-toast" hidden></div>
+
+      <div class="dialog-actions">
+        <button id="geminiTestBtn" type="button" class="btn">ทดสอบการเชื่อมต่อ</button>
+        <form method="dialog">
+          <button type="submit" class="btn ghost">ยกเลิก</button>
+        </form>
+        <button id="geminiSaveBtn" type="button" class="btn primary">บันทึกการตั้งค่า</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Context Menu (⋮) -->
+  <div id="contextMenu" class="context-menu" role="menu" hidden>
+    <button id="ctxRenameBtn" type="button" class="context-menu-item" role="menuitem">
+      <span aria-hidden="true">✏️</span>
+      <span>เปลี่ยนชื่อ</span>
+    </button>
+    <button id="ctxDeleteBtn" type="button" class="context-menu-item danger" role="menuitem">
+      <span aria-hidden="true">🗑️</span>
+      <span>ย้ายไปถังขยะ</span>
+    </button>
+  </div>
+
+  <!-- Rename Dialog -->
+  <dialog id="renameDialog" closedby="any" aria-labelledby="renameDialogTitle">
+    <form id="renameForm" class="dialog-inner">
+      <div class="dialog-head">
+        <h2 id="renameDialogTitle">เปลี่ยนชื่อ</h2>
+        <button id="renameCloseBtn" type="button" class="icon-btn" aria-label="ปิดหน้าต่าง">✕</button>
+      </div>
+      <div class="field">
+        <label for="renameInput" id="renameLabel">ชื่อใหม่</label>
+        <input id="renameInput" type="text" class="input" required />
+      </div>
+      <div class="dialog-actions">
+        <button id="renameCancelBtn" type="button" class="btn ghost">ยกเลิก</button>
+        <button type="submit" class="btn primary">บันทึกชื่อ</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Trash Bin Dialog (60-day retention) -->
+  <dialog id="trashDialog" class="trash-dialog" closedby="any" aria-labelledby="trashDialogTitle">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h2 id="trashDialogTitle">🗑️ ถังขยะ (เก็บไว้ 60 วัน)</h2>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" aria-label="ปิดหน้าต่าง">✕</button>
+        </form>
+      </div>
+      <p class="trash-hint">รายการที่ลบจะถูกเก็บไว้ชั่วคราว <strong>2 เดือน (60 วัน)</strong> ก่อนลบถาวรอัตโนมัติ คุณสามารถกดกู้คืนหรือลบถาวรได้ทันที</p>
+      <div id="trashFilterBar" class="trash-filters" role="tablist" aria-label="กรองรายการในถังขยะ">
+        <button type="button" class="trash-filter-btn active" data-trash-filter="all" role="tab" aria-selected="true">ทั้งหมด (<span id="trashFilterAllCount">0</span>)</button>
+        <button type="button" class="trash-filter-btn" data-trash-filter="group" role="tab" aria-selected="false">📁 เรื่อง (<span id="trashFilterGroupCount">0</span>)</button>
+        <button type="button" class="trash-filter-btn" data-trash-filter="item" role="tab" aria-selected="false">📄 ตอน (<span id="trashFilterItemCount">0</span>)</button>
+        <button type="button" class="trash-filter-btn" data-trash-filter="tag" role="tab" aria-selected="false">🏷️ Tag / หมวด (<span id="trashFilterTagCount">0</span>)</button>
+        <button type="button" class="trash-filter-btn" data-trash-filter="dialogue" role="tab" aria-selected="false">💬 คู่สนทนา (<span id="trashFilterDlgCount">0</span>)</button>
+      </div>
+      <div id="trashNotice" class="trash-notice" hidden></div>
+      <div id="trashList" class="trash-list"></div>
+      <div class="dialog-actions">
+        <button id="emptyTrashBtn" type="button" class="btn danger-btn">ล้างถังขยะทั้งหมด</button>
+        <form method="dialog">
+          <button type="submit" class="btn primary">ปิด</button>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Settings Modal (Theme & Language) -->
+  <dialog id="settingsDialog" closedby="any" aria-labelledby="settingsDialogTitle">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h2 id="settingsDialogTitle">⚙️ ตั้งค่าหน้าตา &amp; ภาษา</h2>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" aria-label="ปิดหน้าต่าง">✕</button>
+        </form>
+      </div>
+
+      <div class="field">
+        <label>🎨 ชุดธีมสี (รองรับทั้งโหมดสว่างและโหมดมืด)</label>
+        <div id="themePresetGrid" class="theme-preset-grid" role="radiogroup" aria-label="เลือกชุดธีมสี">
+          <button type="button" class="theme-preset-card" data-theme-preset="editorial" role="radio" aria-checked="false">
+            <span class="theme-swatch" style="background:linear-gradient(135deg,#171614 50%,#2DD4BF 50%);"></span>
+            <span class="theme-preset-info"><strong>Editorial Paper</strong><small>กระดาษอบอุ่น · เขียวมรกต</small></span>
+          </button>
+          <button type="button" class="theme-preset-card" data-theme-preset="antigravity" role="radio" aria-checked="false">
+            <span class="theme-swatch" style="background:linear-gradient(135deg,#0D0F14 50%,#818CF8 50%);"></span>
+            <span class="theme-preset-info"><strong>Antigravity Pro</strong><small>Obsidian คม · ม่วงคราม</small></span>
+          </button>
+          <button type="button" class="theme-preset-card" data-theme-preset="notion" role="radio" aria-checked="false">
+            <span class="theme-swatch" style="background:linear-gradient(135deg,#191919 50%,#529CCA 50%);"></span>
+            <span class="theme-preset-info"><strong>Notion Focus</strong><small>Charcoal โปร่ง · ฟ้าซอฟต์</small></span>
+          </button>
+          <button type="button" class="theme-preset-card" data-theme-preset="diff" role="radio" aria-checked="false">
+            <span class="theme-swatch" style="background:linear-gradient(135deg,#0B1120 50%,#38BDF8 50%);"></span>
+            <span class="theme-preset-info"><strong>Diff Workbench</strong><small>Deep Navy · ฟ้าสว่าง</small></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="uiLanguageSelect">🌐 ภาษาหน้าเว็บ (UI Language)</label>
+        <select id="uiLanguageSelect" class="select">
+          <option value="th">ภาษาไทย (ค่าเริ่มต้น)</option>
+          <option value="en">English (เตรียมรองรับในเฟสถัดไป)</option>
+        </select>
+        <small>บันทึกค่าลงเครื่องอัตโนมัติ พร้อมขยายระบบแปลเมนูหลายภาษาในอนาคต</small>
+      </div>
+
+      <div class="dialog-actions">
+        <form method="dialog">
+          <button type="submit" class="btn primary">เสร็จสิ้น</button>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Trash Restore Conflict Dialog -->
+  <dialog id="trashConflictDialog" class="trash-conflict-dialog" closedby="any" aria-labelledby="trashConflictTitle">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h2 id="trashConflictTitle">พบข้อมูลซ้ำกับของที่ใช้อยู่</h2>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" aria-label="ปิดหน้าต่าง">✕</button>
+        </form>
+      </div>
+      <p id="trashConflictDesc" class="trash-hint"></p>
+      <div id="trashConflictCompare" class="conflict-compare-grid"></div>
+      <div id="trashConflictActions" class="dialog-actions conflict-actions"></div>
+    </div>
+  </dialog>
+
+  <script type="module" src="./js/app.js?v=1"></script>
+</body>
+</html>

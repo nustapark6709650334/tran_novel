@@ -4460,6 +4460,10 @@ code {
   opacity: 1;
 }
 
+.para-scan-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 70%, var(--border));
+}
+
 /* ===== Storage Backend & Backup/Restore UI ===== */
 .sidebar-footer-btn {
   width: 100%;

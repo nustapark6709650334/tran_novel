@@ -565,12 +565,296 @@ async def test_gemini_key(api_key: str, model: str | None = None) -> dict[str, A
     return {"ok": True, "model": chosen_model}
 
 
+_DEFAULT_SCAN_CAT_IDS = ("char", "place", "skill", "sfx")
+
+
+def _format_scan_categories(
+    tag_categories: list[dict[str, Any]] | None = None,
+) -> tuple[set[str], str, str]:
+    valid_ids: list[str] = []
+    rule_lines: list[str] = []
+    for cat in tag_categories or []:
+        if not isinstance(cat, dict):
+            continue
+        cid = str(cat.get("id", "")).strip()
+        if not cid or cid in valid_ids:
+            continue
+        valid_ids.append(cid)
+        label = str(cat.get("label", cid)).strip()
+        rule = str(cat.get("rule", "")).strip()
+        rule_lines.append(f"- {cid} ({label}): {rule}" if rule else f"- {cid} ({label})")
+    if not valid_ids:
+        return set(_DEFAULT_SCAN_CAT_IDS), " | ".join(_DEFAULT_SCAN_CAT_IDS), ""
+    choices = " | ".join(valid_ids)
+    rules_block = "\nหมวด Tag ที่ใช้งานและกฎประจำหมวด:\n" + "\n".join(rule_lines) + "\n"
+    return set(valid_ids), choices, rules_block
+
+
+def _sanitize_scan_output(
+    parsed: Any,
+    valid_cat_ids: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    allowed_cats = valid_cat_ids or set(_DEFAULT_SCAN_CAT_IDS)
+    fallback_cat = "char" if "char" in allowed_cats else next(iter(allowed_cats), "char")
+    entities = parsed.get("entities") if isinstance(parsed, dict) else []
+    dialogues = parsed.get("dialogues") if isinstance(parsed, dict) else []
+    summary = str(parsed.get("summary", "")).strip() if isinstance(parsed, dict) else ""
+
+    clean_entities: list[dict[str, Any]] = []
+    for ent in entities or []:
+        if not isinstance(ent, dict):
+            continue
+        src = str(ent.get("source", "")).strip()
+        tgt = str(ent.get("target", "")).strip()
+        if not src or not tgt:
+            continue
+        cat_id = str(ent.get("categoryId", fallback_cat)).strip()
+        if cat_id not in allowed_cats:
+            cat_id = fallback_cat
+        clean_entities.append(
+            {
+                "source": src,
+                "target": tgt,
+                "categoryId": cat_id,
+                "gender": str(ent.get("gender", "")).strip() or "ไม่ระบุ" if cat_id == "char" else "",
+                "defaultSelfPronoun": str(ent.get("defaultSelfPronoun", "")).strip() if cat_id == "char" else "",
+                "defaultParticle": str(ent.get("defaultParticle", "")).strip() if cat_id == "char" else "",
+                "defaultStyle": str(ent.get("defaultStyle", "")).strip() if cat_id == "char" else "",
+                "preferences": str(ent.get("preferences", "")).strip() if cat_id == "char" else "",
+                "note": str(ent.get("note", "")).strip(),
+            }
+        )
+
+    clean_dialogues: list[dict[str, Any]] = []
+    for dlg in dialogues or []:
+        if not isinstance(dlg, dict):
+            continue
+        quote = str(dlg.get("quote", "")).strip()
+        if not quote:
+            continue
+        clean_dialogues.append(
+            {
+                "quote": quote,
+                "speaker": str(dlg.get("speaker", "")).strip() or "?",
+                "listener": str(dlg.get("listener", "")).strip() or "?",
+                "gender": str(dlg.get("gender", "")).strip() or "ไม่ระบุ",
+                "relation": str(dlg.get("relation", "")).strip() or "เท่าเทียม / เพื่อน",
+                "speechStyle": str(dlg.get("speechStyle", "")).strip(),
+                "selfPronoun": str(dlg.get("selfPronoun", "")).strip(),
+                "addressTerm": str(dlg.get("addressTerm", "")).strip(),
+                "particle": str(dlg.get("particle", "")).strip(),
+            }
+        )
+
+    return clean_entities, clean_dialogues, summary
+
+
+async def _scan_paragraphs_batch(
+    batch_items: list[tuple[int, str]],
+    language: str,
+    known_entities: list[dict[str, Any]],
+    api_key: str,
+    chosen_model: str,
+    tag_categories: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    valid_cat_ids, cat_choices, cat_rules_block = _format_scan_categories(tag_categories)
+    system_instruction = (
+        "You are an expert literary translator preparing a glossary and dialogue sheet "
+        "for translating an English or Japanese novel into natural Thai. "
+        "Return ONLY valid JSON matching the exact schema requested."
+    )
+    numbered_text = "\n\n".join(f"[ย่อหน้า ¶{idx + 1}]\n{text}" for idx, text in batch_items)
+    prompt = f"""วิเคราะห์ย่อหน้าต้นฉบับนิยายต่อไปนี้ (ภาษาต้นทาง: {language}) เพื่อสกัดคำเฉพาะที่ควรล็อกคำแปล และบทสนทนาที่ต้องคุมสรรพนาม/หางเสียง
+{cat_rules_block}
+ตารางคำเฉพาะที่มีอยู่แล้ว (ห้ามส่งคำเดิมซ้ำใน entities แต่ยังให้ใช้ชื่อเหล่านี้เป็น speaker/listener ใน dialogues ได้ตามปกติ):
+{_format_entities_block(known_entities)}
+
+ส่งออกเป็น JSON รูปแบบนี้เท่านั้น:
+{{
+  "entities": [
+    {{
+      "source": "คำต้นฉบับใหม่ที่ยังไม่เคยมีในตาราง เช่น Eldora",
+      "target": "คำแปล/ทับศัพท์ไทยคงที่ เช่น เอลโดร่า",
+      "categoryId": "{cat_choices}",
+      "gender": "หญิง | ชาย | ไม่ระบุ (เฉพาะหมวด char)",
+      "defaultSelfPronoun": "คำแทนตัวเองประจำตัวตามนิสัย (เฉพาะหมวด char · เว้นว่างได้ถ้าไม่ชัด)",
+      "defaultParticle": "หางเสียงประจำตัว (เฉพาะหมวด char · เว้นว่างได้ถ้าไม่ชัด)",
+      "defaultStyle": "แก่นนิสัย 2-4 คำเดี่ยวแบบมีเครื่องหมาย +/- (เฉพาะหมวด char เช่น +สุขุม +อบอุ่น -พูดหยาบ)",
+      "preferences": "รสนิยมต่อคนอื่นแบบมีเครื่องหมาย +/- (เฉพาะหมวด char · เว้นว่างได้ถ้าไม่ชัด)",
+      "note": "บริบท/โทนการแปล เช่น เมืองหลวง ขุนนางเยอะ ใช้ภาษาหรูหรา"
+    }}
+  ],
+  "dialogues": [
+    {{
+      "quote": "ประโยคบทพูดต้นฉบับแบบตรงตัวจากย่อหน้าที่ส่งให้ (ดึงได้แม้เป็นตัวละครที่มีอยู่แล้ว)",
+      "speaker": "ผู้พูด",
+      "listener": "ผู้ฟัง",
+      "gender": "หญิง | ชาย | ไม่ระบุ",
+      "relation": "ความสัมพันธ์/บริบทสังคม เช่น น้อง → พี่ชาย",
+      "speechStyle": "หมวก/ท่าทีเมื่อคุยกับคู่สนทนานี้แบบคำเดี่ยว +/- (เช่น +ขี้อ้อน -ทางการ)",
+      "selfPronoun": "คำแทนตัวเองเฉพาะคู่นี้ (เว้นว่างได้ถ้าอยากให้เลือกตามนิสัย)",
+      "addressTerm": "คำเรียกอีกฝ่ายเฉพาะคู่นี้ (เว้นว่างได้ถ้าอยากให้เลือกตามนิสัย)",
+      "particle": "หางเสียงเฉพาะคู่นี้ (เว้นว่างได้ถ้าอยากให้เลือกตามนิสัย)"
+    }}
+  ],
+  "summary": "สรุปสั้นๆ ภาษาไทย 1 บรรทัดว่าพบอะไรบ้าง"
+}}
+
+ย่อหน้าที่จะวิเคราะห์:
+{numbered_text}"""
+
+    raw = await call_gemini(
+        prompt=prompt,
+        system_instruction=system_instruction,
+        api_key=api_key,
+        model=chosen_model,
+        json_mode=True,
+        timeout=90.0,
+    )
+    try:
+        parsed = _extract_json_block(raw)
+    except json.JSONDecodeError as exc:
+        raise GeminiError(502, "ไม่สามารถอ่านผลลัพธ์ JSON จาก Gemini ได้ กรุณาลองสแกนใหม่อีกครั้ง") from exc
+
+    clean_entities, clean_dialogues, summary = _sanitize_scan_output(parsed, valid_cat_ids)
+    return {
+        "entities": clean_entities,
+        "dialogues": clean_dialogues,
+        "summary": summary,
+    }
+
+
+async def scan_chapter_stream(
+    source_text: str,
+    language: str,
+    existing_entities: list[dict[str, Any]],
+    api_key: str,
+    model: str | None = None,
+    para_indices: list[int] | None = None,
+    start_offset: int = 0,
+    batch_size: int = 12,
+    tag_categories: list[dict[str, Any]] | None = None,
+    is_disconnected: Any | None = None,
+):
+    paras = split_paragraphs(source_text)
+    if not paras:
+        raise GeminiError(400, "ยังไม่มีข้อความต้นฉบับสำหรับสแกน")
+
+    if para_indices is not None and len(para_indices) > 0:
+        valid_set = {
+            int(i) for i in para_indices if isinstance(i, int) and 0 <= int(i) < len(paras)
+        }
+        target_indices = sorted(valid_set)
+        if not target_indices:
+            raise GeminiError(400, "ไม่พบย่อหน้าที่เลือกสำหรับสแกน")
+        safe_batch = 10
+    else:
+        target_indices = list(range(len(paras)))
+        safe_batch = max(1, int(batch_size or 12))
+
+    chosen_model = resolve_model(model)
+    total_target = len(target_indices)
+    safe_offset = max(0, min(int(start_offset or 0), total_target))
+    total_batches = (total_target + safe_batch - 1) // safe_batch
+
+    working_entities: list[dict[str, Any]] = list(existing_entities or [])
+    known_lower = {
+        str(e.get("source", "")).strip().lower()
+        for e in working_entities
+        if isinstance(e, dict) and str(e.get("source", "")).strip()
+    }
+    total_added_ents = 0
+    total_added_dlgs = 0
+
+    yield {
+        "type": "start",
+        "totalTarget": total_target,
+        "totalBatches": total_batches,
+        "startOffset": safe_offset,
+        "model": chosen_model,
+    }
+
+    for offset in range(safe_offset, total_target, safe_batch):
+        if is_disconnected and await is_disconnected():
+            return
+        chunk_indices = target_indices[offset : offset + safe_batch]
+        batch_num = (offset // safe_batch) + 1
+
+        yield {
+            "type": "batch_start",
+            "batch": batch_num,
+            "totalBatches": total_batches,
+            "fromPara": chunk_indices[0],
+            "toPara": chunk_indices[-1],
+            "paraIndices": chunk_indices,
+            "completedCount": offset,
+            "totalTarget": total_target,
+        }
+
+        try:
+            batch_res = await _scan_paragraphs_batch(
+                batch_items=[(i, paras[i]) for i in chunk_indices],
+                language=language,
+                known_entities=working_entities,
+                api_key=api_key,
+                chosen_model=chosen_model,
+                tag_categories=tag_categories,
+            )
+        except GeminiError as exc:
+            yield {
+                "type": "error",
+                "message": exc.message,
+                "statusCode": exc.status_code,
+                "failedBatch": batch_num,
+                "failedOffset": offset,
+                "fromPara": chunk_indices[0],
+                "completedCount": offset,
+                "totalTarget": total_target,
+            }
+            return
+
+        new_ents: list[dict[str, Any]] = []
+        for ent in batch_res["entities"]:
+            key = ent["source"].strip().lower()
+            if not key or key in known_lower:
+                continue
+            known_lower.add(key)
+            new_ents.append(ent)
+            working_entities.append(ent)
+
+        total_added_ents += len(new_ents)
+        total_added_dlgs += len(batch_res["dialogues"])
+
+        yield {
+            "type": "batch_done",
+            "batch": batch_num,
+            "totalBatches": total_batches,
+            "fromPara": chunk_indices[0],
+            "toPara": chunk_indices[-1],
+            "paraIndices": chunk_indices,
+            "entities": new_ents,
+            "dialogues": batch_res["dialogues"],
+            "summary": batch_res["summary"],
+            "completedCount": offset + len(chunk_indices),
+            "totalTarget": total_target,
+        }
+
+    yield {
+        "type": "complete",
+        "totalTarget": total_target,
+        "addedEntities": total_added_ents,
+        "addedDialogues": total_added_dlgs,
+        "model": chosen_model,
+    }
+
+
 async def scan_entities_and_dialogues(
     source_text: str,
     language: str,
     existing_entities: list[dict[str, Any]],
     api_key: str,
     model: str | None = None,
+    tag_categories: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     paras = split_paragraphs(source_text)
     if not paras:
@@ -578,13 +862,14 @@ async def scan_entities_and_dialogues(
 
     chosen_model = resolve_model(model)
     truncated = len(source_text) > 65000
+    valid_cat_ids, cat_choices, cat_rules_block = _format_scan_categories(tag_categories)
     system_instruction = (
         "You are an expert literary translator preparing a glossary and dialogue sheet "
         "for translating an English or Japanese novel into natural Thai. "
         "Return ONLY valid JSON matching the exact schema requested."
     )
     prompt = f"""วิเคราะห์ต้นฉบับนิยายต่อไปนี้ (ภาษาต้นทาง: {language}) เพื่อสกัดคำเฉพาะที่ควรล็อกคำแปล และบทสนทนาที่ต้องคุมสรรพนาม/หางเสียง
-
+{cat_rules_block}
 ตารางคำเฉพาะที่มีอยู่แล้ว (อย่าสร้างซ้ำ):
 {_format_entities_block(existing_entities)}
 
@@ -594,7 +879,7 @@ async def scan_entities_and_dialogues(
     {{
       "source": "คำต้นฉบับที่ต้องล็อก เช่น Eldora",
       "target": "คำแปล/ทับศัพท์ไทยคงที่ เช่น เอลโดร่า",
-      "categoryId": "char | place | skill | sfx",
+      "categoryId": "{cat_choices}",
       "gender": "หญิง | ชาย | ไม่ระบุ (เฉพาะหมวด char)",
       "defaultSelfPronoun": "คำแทนตัวเองประจำตัวตามนิสัย (เฉพาะหมวด char เช่น ข้า / ดิฉัน / หนู · เว้นว่างได้ถ้าไม่ชัด)",
       "defaultParticle": "หางเสียงประจำตัว (เฉพาะหมวด char เช่น คะ / ค่ะ / ครับ / ไม่ใส่ · เว้นว่างได้ถ้าไม่ชัด)",
@@ -634,55 +919,7 @@ async def scan_entities_and_dialogues(
     except json.JSONDecodeError as exc:
         raise GeminiError(502, "ไม่สามารถอ่านผลลัพธ์ JSON จาก Gemini ได้ กรุณาลองสแกนใหม่อีกครั้ง") from exc
 
-    entities = parsed.get("entities") if isinstance(parsed, dict) else []
-    dialogues = parsed.get("dialogues") if isinstance(parsed, dict) else []
-    summary = str(parsed.get("summary", "")).strip() if isinstance(parsed, dict) else ""
-
-    clean_entities = []
-    for ent in entities or []:
-        if not isinstance(ent, dict):
-            continue
-        src = str(ent.get("source", "")).strip()
-        tgt = str(ent.get("target", "")).strip()
-        if not src or not tgt:
-            continue
-        cat_id = str(ent.get("categoryId", "char")).strip()
-        if cat_id not in {"char", "place", "skill", "sfx"}:
-            cat_id = "char"
-        clean_entities.append(
-            {
-                "source": src,
-                "target": tgt,
-                "categoryId": cat_id,
-                "gender": str(ent.get("gender", "")).strip() or "ไม่ระบุ" if cat_id == "char" else "",
-                "defaultSelfPronoun": str(ent.get("defaultSelfPronoun", "")).strip() if cat_id == "char" else "",
-                "defaultParticle": str(ent.get("defaultParticle", "")).strip() if cat_id == "char" else "",
-                "defaultStyle": str(ent.get("defaultStyle", "")).strip() if cat_id == "char" else "",
-                "preferences": str(ent.get("preferences", "")).strip() if cat_id == "char" else "",
-                "note": str(ent.get("note", "")).strip(),
-            }
-        )
-
-    clean_dialogues = []
-    for dlg in dialogues or []:
-        if not isinstance(dlg, dict):
-            continue
-        quote = str(dlg.get("quote", "")).strip()
-        if not quote:
-            continue
-        clean_dialogues.append(
-            {
-                "quote": quote,
-                "speaker": str(dlg.get("speaker", "")).strip() or "?",
-                "listener": str(dlg.get("listener", "")).strip() or "?",
-                "gender": str(dlg.get("gender", "")).strip() or "ไม่ระบุ",
-                "relation": str(dlg.get("relation", "")).strip() or "เท่าเทียม / เพื่อน",
-                "speechStyle": str(dlg.get("speechStyle", "")).strip(),
-                "selfPronoun": str(dlg.get("selfPronoun", "")).strip(),
-                "addressTerm": str(dlg.get("addressTerm", "")).strip(),
-                "particle": str(dlg.get("particle", "")).strip(),
-            }
-        )
+    clean_entities, clean_dialogues, summary = _sanitize_scan_output(parsed, valid_cat_ids)
 
     if not summary:
         summary = f"สแกนด้วย {chosen_model} พบคำเฉพาะใหม่ {len(clean_entities)} คำ และบทพูด {len(clean_dialogues)} ประโยค"

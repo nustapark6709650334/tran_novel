@@ -44,6 +44,9 @@ import {
   deleteSpeechStylePreset,
   resetDefaultDialoguePresets,
   runAutoScan,
+  runScanSingleParagraph,
+  cancelScanStream,
+  clearScanJob,
   splitParagraphs,
   runTranslate,
   cancelTranslateStream,
@@ -63,7 +66,7 @@ import {
   addModeItem,
   restoreFromTrash,
   checkTrashRestoreConflict,
-} from "../store.js?v=21";
+} from "../store.js?v=23";
 import {
   esc,
   escapeRegExp,
@@ -72,7 +75,7 @@ import {
   formatNovelForExport,
   parseTraitTokens,
   formatTraitTokens,
-} from "../utils.js?v=21";
+} from "../utils.js?v=23";
 
 const LAYER_OPTIONS = [
   { id: "source", label: "📄 ต้นฉบับ" },
@@ -88,9 +91,8 @@ const ICON_PRESETS = ["👤", "🏙️", "⚔️", "💥", "🧙", "🐉", "👑
 const SLIM_STEPS = [
   { num: 1, label: "วางต้นฉบับ" },
   { num: 2, label: "Tag & คู่สนทนา" },
-  { num: 3, label: "แปลจริง" },
-  { num: 4, label: "ตรวจทาน & เทียบ" },
-  { num: 5, label: "อ่าน & ส่งออก" },
+  { num: 3, label: "แปล & เกลาสำนวน" },
+  { num: 4, label: "อ่าน & ส่งออก" },
 ];
 
 let editingEntityId = "";
@@ -157,7 +159,7 @@ function isSkipNoticeMutedToday() {
 
 function performJumpToDoneChapter(groupId, targetItemId) {
   setActiveGroupItem(groupId, targetItemId);
-  setTranslateStep(5);
+  setTranslateStep(4);
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
@@ -680,18 +682,18 @@ function renderSlimStepper(activeStep) {
 
 function renderUnifiedActionBar(state, itemData) {
   const ts = state.translateState;
-  const activeStep = Math.min(5, ts.activeStep || 1);
+  const activeStep = Math.min(4, ts.activeStep || 1);
   const isSplit = ts.viewLayout !== "single";
   const entCount = (itemData.entities || []).length;
   const dlgCount = (itemData.dialogues || []).length;
   const isAuto = ts.pipelineMode === "auto";
-  const busy = Boolean(state.aiBusy);
+  const busy = Boolean(state.aiBusy || state.scanningPara || state.retranslatingPara);
   const activeItem = getActiveItem(state);
   const itemId = activeItem?.id || "";
   const isDone = activeItem?.status === "done";
   const demoNotice = !isGeminiReady(state) && activeStep >= 2 && activeStep <= 3;
   const cats = ts.tagCategories || [];
-  const showWorkspaceControls = activeStep >= 2 && activeStep <= 4;
+  const showWorkspaceControls = activeStep === 2 || activeStep === 3;
 
   return `
     <div class="studio-toolbar" role="region" aria-label="แถบเครื่องมือหลักหน้าแปลนิยาย">
@@ -751,7 +753,22 @@ function renderUnifiedActionBar(state, itemData) {
         }
         ${
           activeStep === 2
-            ? `<button type="button" class="mini-text-btn" data-run-auto="1" ${busy ? "disabled" : ""}>${busy ? "⏳ กำลังสแกน..." : isAuto ? "⚡ AI สแกน Tag" : "🔍 สแกน Tag ด้วย AI"}</button>`
+            ? (() => {
+                const sJob = state.scanJob;
+                const isThisScan = sJob && sJob.itemId === itemId;
+                const isScanning = isThisScan && sJob.status === "running";
+                const canResumeScan =
+                  isThisScan &&
+                  (sJob.status === "cancelled" || sJob.status === "error") &&
+                  sJob.failedOffset > 0 &&
+                  sJob.failedOffset < sJob.totalTarget;
+                const nextParaNum = canResumeScan ? (sJob.paraIndices?.[sJob.failedOffset] ?? sJob.failedOffset) + 1 : 0;
+                return `
+                  ${isScanning ? `<button type="button" class="mini-text-btn danger-text" data-cancel-scan="1">⏹️ ยกเลิกสแกน</button>` : ""}
+                  ${canResumeScan ? `<button type="button" class="mini-text-btn action-primary" data-resume-scan="1" ${busy ? "disabled" : ""}>▶️ สแกนต่อ (¶${nextParaNum})</button>` : ""}
+                  <button type="button" class="mini-text-btn ${canResumeScan ? "" : "action-primary"}" data-run-auto="1" ${busy ? "disabled" : ""}>${isScanning ? `⏳ ${sJob.completedCount}/${sJob.totalTarget}` : busy ? "⏳ กำลังสแกน..." : canResumeScan ? "🔄 สแกนใหม่ทั้งตอน" : isAuto ? "⚡ AI สแกน Tag" : "🔍 สแกน Tag ด้วย AI"}</button>
+                `;
+              })()
             : ""
         }
         ${
@@ -765,19 +782,8 @@ function renderUnifiedActionBar(state, itemData) {
                   (job.status === "cancelled" || job.status === "error") &&
                   job.failedStartIndex > 0 &&
                   job.failedStartIndex < job.totalParas;
+                const hasTranslation = Boolean((itemData.finalText || itemData.aiRawText || "").trim());
                 const canUndo = (itemData.history || []).length > 0;
-                return `
-                  ${canUndo ? `<button type="button" class="mini-text-btn" data-undo-final="1" title="ย้อนกลับคำแปลก่อนหน้า">↩ Undo</button>` : ""}
-                  ${isRunning ? `<button type="button" class="mini-text-btn danger-text" data-cancel-translate="1">⏹️ ยกเลิก</button>` : ""}
-                  ${canResume ? `<button type="button" class="mini-text-btn action-primary" data-resume-translate="1" ${busy ? "disabled" : ""}>▶️ แปลต่อ (¶${job.failedStartIndex + 1})</button>` : ""}
-                  <button type="button" class="mini-text-btn ${canResume ? "" : "action-primary"}" data-run-translate="1" ${busy ? "disabled" : ""}>${isRunning ? `⏳ ${job.completedParas}/${job.totalParas}` : busy ? "⏳ กำลังแปล..." : canResume ? "🔄 เริ่มใหม่ทั้งตอน" : "🚀 เริ่มแปลตอนนี้"}</button>
-                `;
-              })()
-            : ""
-        }
-        ${
-          activeStep === 4
-            ? (() => {
                 const maxParas = Math.max(
                   splitParagraphs(itemData.sourceText).length,
                   splitParagraphs(itemData.finalText || itemData.aiRawText).length,
@@ -785,14 +791,18 @@ function renderUnifiedActionBar(state, itemData) {
                 );
                 const validSelCount = [...selectedParas].filter((n) => n >= 0 && n < maxParas).length;
                 return `
-          <button type="button" class="mini-text-btn ${showPolishBar ? "active-toggle" : ""}" data-toggle-polish="1">✨ ${showPolishBar ? "ซ่อน" : "เปิด"} AI Polish Bar${!showPolishBar && validSelCount > 0 ? ` (${validSelCount})` : ""}</button>
-          <button type="button" class="mini-text-btn ${isDone ? "active-toggle" : ""}" data-toggle-chapter-done="1" title="สลับสถานะตอนระหว่าง ร่าง / เสร็จแล้ว">${isDone ? "✅ เสร็จแล้ว" : "☑️ ทำเครื่องหมายว่าเสร็จ"}</button>
-        `;
+                  ${isRunning ? `<button type="button" class="mini-text-btn danger-text" data-cancel-translate="1">⏹️ ยกเลิก</button>` : ""}
+                  ${canResume ? `<button type="button" class="mini-text-btn action-primary" data-resume-translate="1" ${busy ? "disabled" : ""}>▶️ แปลต่อ (¶${job.failedStartIndex + 1})</button>` : ""}
+                  <button type="button" class="mini-text-btn ${canResume || hasTranslation ? "" : "action-primary"}" data-run-translate="1" ${busy ? "disabled" : ""}>${isRunning ? `⏳ ${job.completedParas}/${job.totalParas}` : busy ? "⏳ กำลังแปล..." : canResume || hasTranslation ? "🔄 แปลใหม่ทั้งตอน" : "🚀 เริ่มแปล"}</button>
+                  <button type="button" class="mini-text-btn ${showPolishBar ? "active-toggle" : ""}" data-toggle-polish="1">✨ ${showPolishBar ? "ซ่อน" : "เปิด"} AI Polish Bar${!showPolishBar && validSelCount > 0 ? ` (${validSelCount})` : ""}</button>
+                  ${!showPolishBar && canUndo ? `<button type="button" class="mini-text-btn" data-undo-final="1" title="ย้อนกลับคำแปลก่อนหน้า">↩ Undo</button>` : ""}
+                  <button type="button" class="mini-text-btn ${isDone ? "active-toggle" : ""}" data-toggle-chapter-done="1" title="สลับสถานะตอนระหว่าง ร่าง / เสร็จแล้ว">${isDone ? "✅ เสร็จแล้ว" : "☑️ เสร็จ"}</button>
+                `;
               })()
             : ""
         }
         ${
-          activeStep === 5
+          activeStep === 4
             ? `
           <button type="button" class="mini-text-btn action-primary" data-copy-formatted="1">📋 คัดลอก</button>
           <button type="button" class="mini-text-btn" data-export-html="1">📱 .HTML</button>
@@ -965,14 +975,65 @@ function renderTranslateProgressCard(state, itemId) {
   `;
 }
 
-function renderParagraphWorkspace(state, itemData, { editableSource = false, editableFinal = false, allowLayerSwitch = false, allowRetranslate = false, itemId = "" } = {}) {
+function renderScanProgressCard(state, itemId) {
+  const job = state.scanJob;
+  if (!job || job.itemId !== itemId) return "";
+  const total = Math.max(Number(job.totalTarget) || 0, 1);
+  const done = Math.min(Number(job.completedCount) || 0, total);
+  const pct = Math.round((done / total) * 100);
+  const canResume =
+    (job.status === "cancelled" || job.status === "error") &&
+    job.failedOffset > 0 &&
+    job.failedOffset < job.totalTarget;
+  const nextParaNum = canResume ? (job.paraIndices?.[job.failedOffset] ?? job.failedOffset) + 1 : 0;
+
+  let statusClass = "is-running";
+  let title = `🔍 กำลังสแกนชุดที่ ${job.currentBatch || 1}/${job.totalBatches || 1} (¶${(job.fromPara || 0) + 1}–${(job.toPara || 0) + 1})`;
+  if (job.status === "cancelled") {
+    statusClass = "is-cancelled";
+    title = `⏹️ หยุดสแกนชั่วคราวแล้ว — เก็บไว้ ${done}/${job.totalTarget} ย่อหน้า`;
+  } else if (job.status === "error") {
+    statusClass = "is-error";
+    title = `❌ สแกนสะดุดในชุดที่ ${job.currentBatch || 1}/${job.totalBatches || 1}`;
+  } else if (job.status === "done") {
+    statusClass = "is-done";
+    title = `✅ สแกนครบ ${job.totalTarget} ย่อหน้าเรียบร้อย`;
+  }
+
+  return `
+    <div class="translate-progress-card ${statusClass}" role="status" aria-live="polite">
+      <div class="progress-head">
+        <div class="progress-title-row">
+          <strong>${esc(title)}</strong>
+          <span class="chip">${esc(job.model || "")}</span>
+          <span class="chip ok">+${Number(job.addedEntities || 0)} Tag · +${Number(job.addedDialogues || 0)} บทพูด</span>
+          <span class="chip ${job.status === "done" ? "ok" : ""}">${done}/${job.totalTarget} (${pct}%)</span>
+        </div>
+        <div class="btn-row">
+          ${job.status === "running" ? `<button type="button" class="mini-text-btn danger-text" data-cancel-scan="1">⏹️ ยกเลิก</button>` : ""}
+          ${canResume ? `<button type="button" class="btn primary mini-submit" data-resume-scan="1" ${state.aiBusy ? "disabled" : ""}>▶️ สแกนต่อจาก ¶${nextParaNum}</button>` : ""}
+          ${job.status === "cancelled" || job.status === "error" ? `<button type="button" class="btn mini-submit" data-run-auto="1" ${state.aiBusy ? "disabled" : ""}>🔄 สแกนใหม่ทั้งตอน</button>` : ""}
+          ${job.status !== "running" ? `<button type="button" class="mini-text-btn" data-dismiss-scan-job="1" aria-label="ปิดแถบความคืบหน้าการสแกน">✕</button>` : ""}
+        </div>
+      </div>
+      <div class="progress-bar-track">
+        <div class="progress-bar-fill" style="width:${pct}%"></div>
+      </div>
+      ${job.status === "error" && job.errorMessage ? `<small class="progress-error-msg">${esc(job.errorMessage)}</small>` : ""}
+    </div>
+  `;
+}
+
+function renderParagraphWorkspace(state, itemData, { editableSource = false, editableFinal = false, allowLayerSwitch = false, allowRetranslate = false, allowParaSelect = false, allowParaScan = false, itemId = "" } = {}) {
   const ts = state.translateState;
   const isSplit = ts.viewLayout !== "single";
   const cats = ts.tagCategories;
   const tagCtx = createTagRenderContext(itemData, cats, ts.compactTags);
   const srcParas = splitParagraphs(itemData.sourceText);
   const retransState = state.retranslatingPara;
-  const isRetransBusy = Boolean(state.aiBusy || retransState);
+  const scanParaState = state.scanningPara;
+  const canSelect = allowParaSelect || allowRetranslate;
+  const isAnyBusy = Boolean(state.aiBusy || retransState || scanParaState);
 
   if (isSplit) {
     const leftParas = getLayerParagraphs(itemData, ts.leftLayer);
@@ -987,8 +1048,9 @@ function renderParagraphWorkspace(state, itemData, { editableSource = false, edi
       const rText = rightParas[idx] || "";
       const isAct = idx === activeIdx;
       const isLast = idx === maxLen - 1;
-      const isMultiSel = allowRetranslate && selectedParas.has(idx);
+      const isMultiSel = canSelect && selectedParas.has(idx);
       const isThisRetrans = retransState && retransState.itemId === itemId && retransState.paraIdx === idx;
+      const isThisScanning = scanParaState && scanParaState.itemId === itemId && scanParaState.paraIdx === idx;
       const hasSrc = Boolean(srcParas[idx]);
       return `
         <div class="para-row split-windows center-rail-grid ${isAct ? "active" : ""} ${isMultiSel ? "is-multi-selected" : ""} ${isLast ? "is-last" : ""}" data-para="${idx}">
@@ -997,13 +1059,18 @@ function renderParagraphWorkspace(state, itemData, { editableSource = false, edi
           </div>
           <div class="para-center-rail">
             ${
-              allowRetranslate
+              canSelect
                 ? `<button type="button" class="para-num para-select-btn ${isMultiSel ? "is-selected" : ""}" data-select-para="${idx}" aria-pressed="${isMultiSel}" title="คลิกเลือก/ยกเลิก ¶${idx + 1} · Shift+คลิก เลือกเป็นช่วง">${isMultiSel ? `✓ ¶${idx + 1}` : `¶${idx + 1}`}</button>`
                 : `<span class="para-num">¶${idx + 1}</span>`
             }
             ${
+              allowParaScan && hasSrc
+                ? `<button type="button" class="para-retrans-btn para-scan-btn ${isThisScanning ? "is-busy" : ""}" data-scan-para="${idx}" title="สแกน Tag & คู่สนทนาเฉพาะย่อหน้า ¶${idx + 1}" aria-label="สแกนย่อหน้า ¶${idx + 1}" ${isAnyBusy ? "disabled" : ""}>${isThisScanning ? "⏳" : "🔍"}</button>`
+                : ""
+            }
+            ${
               allowRetranslate && hasSrc
-                ? `<button type="button" class="para-retrans-btn ${isThisRetrans ? "is-busy" : ""}" data-retrans-para="${idx}" title="แปลใหม่เฉพาะย่อหน้า ¶${idx + 1} จากต้นฉบับ" aria-label="แปลใหม่ย่อหน้า ¶${idx + 1}" ${isRetransBusy ? "disabled" : ""}>${isThisRetrans ? "⏳" : "🔄"}</button>`
+                ? `<button type="button" class="para-retrans-btn ${isThisRetrans ? "is-busy" : ""}" data-retrans-para="${idx}" title="แปลใหม่เฉพาะย่อหน้า ¶${idx + 1} จากต้นฉบับ" aria-label="แปลใหม่ย่อหน้า ¶${idx + 1}" ${isAnyBusy ? "disabled" : ""}>${isThisRetrans ? "⏳" : "🔄"}</button>`
                 : ""
             }
           </div>
@@ -1065,21 +1132,27 @@ function renderParagraphWorkspace(state, itemData, { editableSource = false, edi
   const rows = Array.from({ length: count }, (_, idx) => {
     const text = singleParas[idx] || "";
     const isAct = idx === activeIdx;
-    const isMultiSel = allowRetranslate && selectedParas.has(idx);
+    const isMultiSel = canSelect && selectedParas.has(idx);
     const isThisRetrans = retransState && retransState.itemId === itemId && retransState.paraIdx === idx;
+    const isThisScanning = scanParaState && scanParaState.itemId === itemId && scanParaState.paraIdx === idx;
     const hasSrc = Boolean(srcParas[idx]);
     return `
       <div class="para-row single ${isAct ? "active" : ""} ${isMultiSel ? "is-multi-selected" : ""}" data-para="${idx}">
         <div class="para-num-col">
           ${
-            allowRetranslate
+            canSelect
               ? `<button type="button" class="para-num para-select-btn ${isMultiSel ? "is-selected" : ""}" data-select-para="${idx}" aria-pressed="${isMultiSel}" title="คลิกเลือก/ยกเลิก ¶${idx + 1} · Shift+คลิก เลือกเป็นช่วง">${isMultiSel ? `✓ ¶${idx + 1}` : `¶${idx + 1}`}</button>`
               : `<div class="para-num">¶${idx + 1}</div>`
           }
           ${allowLayerSwitch ? `<button type="button" class="para-swap-inline" data-para-swap="${idx}" title="${esc(swapHint)}" aria-label="${esc(swapHint)}">⇄</button>` : ""}
           ${
+            allowParaScan && hasSrc
+              ? `<button type="button" class="para-retrans-btn para-scan-btn ${isThisScanning ? "is-busy" : ""}" data-scan-para="${idx}" title="สแกน Tag & คู่สนทนาเฉพาะย่อหน้า ¶${idx + 1}" aria-label="สแกนย่อหน้า ¶${idx + 1}" ${isAnyBusy ? "disabled" : ""}>${isThisScanning ? "⏳" : "🔍"}</button>`
+              : ""
+          }
+          ${
             allowRetranslate && hasSrc
-              ? `<button type="button" class="para-retrans-btn ${isThisRetrans ? "is-busy" : ""}" data-retrans-para="${idx}" title="แปลใหม่เฉพาะย่อหน้า ¶${idx + 1} จากต้นฉบับ" aria-label="แปลใหม่ย่อหน้า ¶${idx + 1}" ${isRetransBusy ? "disabled" : ""}>${isThisRetrans ? "⏳" : "🔄"}</button>`
+              ? `<button type="button" class="para-retrans-btn ${isThisRetrans ? "is-busy" : ""}" data-retrans-para="${idx}" title="แปลใหม่เฉพาะย่อหน้า ¶${idx + 1} จากต้นฉบับ" aria-label="แปลใหม่ย่อหน้า ¶${idx + 1}" ${isAnyBusy ? "disabled" : ""}>${isThisRetrans ? "⏳" : "🔄"}</button>`
               : ""
           }
         </div>
@@ -1210,7 +1283,7 @@ function renderPolishDiffPreview(pending) {
 
 function renderMultiSelectBar(state, itemId, activeStep, itemData) {
   if (selectedParas.size === 0) return "";
-  if (activeStep === 4 && showPolishBar) return "";
+  if (activeStep === 3 && showPolishBar) return "";
   const totalCount = Math.max(
     splitParagraphs(itemData.sourceText).length,
     splitParagraphs(itemData.finalText || itemData.aiRawText).length,
@@ -1218,7 +1291,7 @@ function renderMultiSelectBar(state, itemId, activeStep, itemData) {
   );
   const selList = [...selectedParas].filter((n) => n >= 0 && n < totalCount).sort((a, b) => a - b);
   if (selList.length === 0) return "";
-  const isBusy = Boolean(state.aiBusy || state.retranslatingPara);
+  const isBusy = Boolean(state.aiBusy || state.retranslatingPara || state.scanningPara);
   return `
     <div class="multi-select-bar">
       <div class="btn-row" style="flex-wrap:wrap;gap:6px;">
@@ -1226,8 +1299,14 @@ function renderMultiSelectBar(state, itemId, activeStep, itemData) {
         <small class="muted-hint">Shift+คลิกเลข ¶ เพื่อเลือกเป็นช่วง</small>
       </div>
       <div class="btn-row" style="flex-wrap:wrap;gap:6px;">
-        ${activeStep === 4 ? `<button type="button" class="btn primary mini-submit" data-toggle-polish="1">✨ เปิด AI Polish Bar</button>` : ""}
-        <button type="button" class="btn mini-submit" data-retrans-selected="1" ${isBusy ? "disabled" : ""}>🔄 แปลใหม่ (${selList.length} ย่อหน้า)</button>
+        ${
+          activeStep === 2
+            ? `<button type="button" class="btn primary mini-submit" data-scan-selected="1" ${isBusy ? "disabled" : ""}>🔍 สแกน Tag &amp; คู่สนทนา (${selList.length} ย่อหน้า)</button>`
+            : `
+              <button type="button" class="btn primary mini-submit" data-toggle-polish="1">✨ เปิด AI Polish Bar</button>
+              <button type="button" class="btn mini-submit" data-retrans-selected="1" ${isBusy ? "disabled" : ""}>🔄 แปลใหม่ (${selList.length} ย่อหน้า)</button>
+            `
+        }
         <button type="button" class="mini-text-btn" data-clear-para-select="1">✕ ล้างที่เลือก</button>
       </div>
     </div>
@@ -1457,7 +1536,7 @@ function renderExportStep(state, itemId, itemData) {
 
     <div class="step-footer stage5-nav-footer">
       <button type="button" class="btn" data-nav-done-chapter="-1" ${prevNav ? "" : "disabled"} title="ไปตอนก่อนหน้าที่เสร็จแล้ว (ปุ่มลูกศร ←)">${esc(prevBtnLabel)}</button>
-      <button type="button" class="btn ghost" data-step="4">✏️ ตรวจทานขั้น 4</button>
+      <button type="button" class="btn ghost" data-step="3">✏️ ตรวจทาน &amp; เกลาสำนวน (ขั้น 3)</button>
       <button type="button" class="btn ${nextNav ? "primary" : ""}" data-nav-done-chapter="1" ${nextNav ? "" : "disabled"} title="ไปตอนถัดไปที่เสร็จแล้ว (ปุ่มลูกศร →)">${esc(nextBtnLabel)}</button>
     </div>
   `;
@@ -2004,11 +2083,11 @@ function renderTagStudioPage(state, itemId, itemData) {
 }
 
 function renderStepWorkspace(state, itemId, itemData) {
-  const activeStep = Math.min(5, state.translateState.activeStep || 1);
+  const activeStep = Math.min(4, state.translateState.activeStep || 1);
   if (activeStep === 1) {
     return renderSourceInputStep(itemData);
   }
-  if (activeStep === 5) {
+  if (activeStep === 4) {
     return renderExportStep(state, itemId, itemData);
   }
 
@@ -2017,17 +2096,36 @@ function renderStepWorkspace(state, itemId, itemData) {
   const job = state.translateJob;
   const isThisJob = job && job.itemId === itemId;
   const showProgressCard = isThisJob && (activeStep === 3 || job.status === "running");
+  const sJob = state.scanJob;
+  const isThisScan = sJob && sJob.itemId === itemId;
+  const showScanCard = isThisScan && (activeStep === 2 || sJob.status === "running");
   const canResumeFooter =
     activeStep === 3 &&
     isThisJob &&
     (job.status === "cancelled" || job.status === "error") &&
     job.failedStartIndex > 0 &&
     job.failedStartIndex < job.totalParas;
+  const canResumeScanFooter =
+    activeStep === 2 &&
+    isThisScan &&
+    (sJob.status === "cancelled" || sJob.status === "error") &&
+    sJob.failedOffset > 0 &&
+    sJob.failedOffset < sJob.totalTarget;
+  const nextScanPara = canResumeScanFooter ? (sJob.paraIndices?.[sJob.failedOffset] ?? sJob.failedOffset) + 1 : 0;
+  const otherScanRunning = sJob && sJob.status === "running" && sJob.itemId !== itemId;
+  const otherTransRunning = job && job.status === "running" && job.itemId !== itemId;
+  const otherJobBanner = otherScanRunning
+    ? `<div class="inline-toast" style="background:var(--warn-soft);border-color:transparent;"><span>⏳ กำลังสแกน Tag ค้างอยู่ที่ตอนอื่น (${sJob.completedCount}/${sJob.totalTarget})</span><button type="button" class="btn mini-btn inline-undo-btn" data-cancel-scan="1">⏹️ ยกเลิกงานนั้น</button></div>`
+    : otherTransRunning
+      ? `<div class="inline-toast" style="background:var(--warn-soft);border-color:transparent;"><span>⏳ กำลังแปลนิยายค้างอยู่ที่ตอนอื่น (${job.completedParas}/${job.totalParas})</span><button type="button" class="btn mini-btn inline-undo-btn" data-cancel-translate="1">⏹️ ยกเลิกงานนั้น</button></div>`
+      : "";
 
   return `
     ${renderToastBanner(state)}
+    ${otherJobBanner}
     ${state.translateState.autoCheckLog && state.translateState.autoCheckLog !== toastMsg ? `<div class="inline-toast ok">${esc(state.translateState.autoCheckLog)}</div>` : ""}
 
+    ${showScanCard ? renderScanProgressCard(state, itemId) : ""}
     ${showProgressCard ? renderTranslateProgressCard(state, itemId) : ""}
 
     ${
@@ -2036,13 +2134,21 @@ function renderStepWorkspace(state, itemId, itemData) {
         : ""
     }
 
-    ${activeStep === 4 && showPolishBar ? renderPolishPanel(state, itemData, itemId) : ""}
-    ${(activeStep === 3 || activeStep === 4) ? renderMultiSelectBar(state, itemId, activeStep, itemData) : ""}
-    ${activeStep === 3 && state.batchParaJob?.itemId === itemId && state.batchParaJob.status === "running" ? `<div class="card" style="margin-bottom:12px;">${renderBatchParaProgress(state, itemId)}</div>` : ""}
-    ${activeStep === 3 && polishPending ? `<div class="card polish-bar">${renderPolishDiffPreview(polishPending)}</div>` : ""}
+    ${activeStep === 3 && showPolishBar ? renderPolishPanel(state, itemData, itemId) : ""}
+    ${renderMultiSelectBar(state, itemId, activeStep, itemData)}
+    ${activeStep === 3 && !showPolishBar && state.batchParaJob?.itemId === itemId && state.batchParaJob.status === "running" ? `<div class="card" style="margin-bottom:12px;">${renderBatchParaProgress(state, itemId)}</div>` : ""}
+    ${activeStep === 3 && !showPolishBar && polishPending ? `<div class="card polish-bar">${renderPolishDiffPreview(polishPending)}</div>` : ""}
 
     <div class="stack-col">
-      ${renderParagraphWorkspace(state, itemData, { editableSource: true, editableFinal: true, allowLayerSwitch: activeStep === 4, allowRetranslate: activeStep === 3 || activeStep === 4, itemId })}
+      ${renderParagraphWorkspace(state, itemData, {
+        editableSource: true,
+        editableFinal: true,
+        allowLayerSwitch: activeStep === 3,
+        allowRetranslate: activeStep === 3,
+        allowParaSelect: activeStep === 2 || activeStep === 3,
+        allowParaScan: activeStep === 2,
+        itemId,
+      })}
     </div>
 
     <div class="step-footer">
@@ -2050,9 +2156,11 @@ function renderStepWorkspace(state, itemId, itemData) {
         ${prevStepMeta ? `<button type="button" class="btn" data-step="${prevStepMeta.num}">← ขั้น ${prevStepMeta.num}: ${prevStepMeta.label}</button>` : ""}
       </div>
       <div class="btn-row">
+        ${activeStep === 2 && isThisScan && sJob.status === "running" ? `<button type="button" class="btn ghost danger-text" data-cancel-scan="1">⏹️ ยกเลิกสแกน</button>` : ""}
+        ${canResumeScanFooter ? `<button type="button" class="btn primary" data-resume-scan="1" ${state.aiBusy ? "disabled" : ""}>▶️ สแกนต่อ (¶${nextScanPara})</button>` : ""}
         ${activeStep === 3 && isThisJob && job.status === "running" ? `<button type="button" class="btn ghost danger-text" data-cancel-translate="1">⏹️ ยกเลิก</button>` : ""}
         ${canResumeFooter ? `<button type="button" class="btn primary" data-resume-translate="1" ${state.aiBusy ? "disabled" : ""}>▶️ แปลต่อ (¶${job.failedStartIndex + 1})</button>` : ""}
-        ${activeStep === 3 ? `<button type="button" class="btn" data-run-translate="1" ${state.aiBusy ? "disabled" : ""}>${state.aiBusy ? "⏳ กำลังแปล..." : "🚀 รันแปลซ้ำ"}</button>` : ""}
+        ${activeStep === 3 ? `<button type="button" class="btn" data-run-translate="1" ${state.aiBusy ? "disabled" : ""}>${state.aiBusy ? "⏳ กำลังแปล..." : "🚀 แปลใหม่ทั้งตอน"}</button>` : ""}
         ${nextStepMeta ? `<button type="button" class="btn primary" data-step="${nextStepMeta.num}">ถัดไป: ขั้น ${nextStepMeta.num} (${nextStepMeta.label}) →</button>` : ""}
       </div>
     </div>
@@ -4279,7 +4387,7 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       !curState.showBookshelf &&
       !curState.translateState.showTagStudio &&
       !curState.translateState.showDialogueStudio &&
-      curState.translateState.activeStep === 5 &&
+      curState.translateState.activeStep === 4 &&
       !document.querySelector("dialog[open]")
     ) {
       const tag = document.activeElement?.tagName;
@@ -4847,13 +4955,13 @@ function attachDelegatedHandlers(container, getCurrentContext) {
     if (stepBtn) {
       toastMsg = "";
       polishPending = null;
+      selectedParas.clear();
+      lastSelectedParaAnchor = null;
       const nextStep = Number(stepBtn.dataset.step);
       if (nextStep === 2) {
         updateTranslateUI({ activeStep: 2, leftLayer: "source", rightLayer: "tagged", singleLayer: "tagged", prevSingleLayer: "source" });
       } else if (nextStep === 3) {
-        updateTranslateUI({ activeStep: 3, leftLayer: "tagged", rightLayer: "ai_raw", singleLayer: "ai_raw", prevSingleLayer: "tagged" });
-      } else if (nextStep === 4) {
-        updateTranslateUI({ activeStep: 4, leftLayer: "tagged", rightLayer: "final", singleLayer: "final", prevSingleLayer: "tagged" });
+        updateTranslateUI({ activeStep: 3, leftLayer: "tagged", rightLayer: "final", singleLayer: "final", prevSingleLayer: "tagged" });
       } else {
         setTranslateStep(nextStep);
       }
@@ -4885,7 +4993,7 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       const nextStatus = toggleChapterDoneStatus(itemId);
       toastMsg =
         nextStatus === "done"
-          ? "✅ ทำเครื่องหมายตอนนี้ว่าเสร็จแล้ว — ครั้งหน้ากดเข้ามาจะเปิดที่ขั้น 5 อัตโนมัติ"
+          ? "✅ ทำเครื่องหมายตอนนี้ว่าเสร็จแล้ว — ครั้งหน้ากดเข้ามาจะเปิดที่ขั้น 4 อัตโนมัติ"
           : "📝 เปลี่ยนสถานะตอนนี้เป็นแบบร่างแล้ว";
       rerender();
       return;
@@ -5559,11 +5667,70 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       return;
     }
 
-    if (event.target.closest("[data-run-auto]")) {
-      if (getState().aiBusy) return;
-      toastMsg = "⏳ กำลังสแกนคำเฉพาะและคู่สนทนา...";
+    if (event.target.closest("[data-cancel-scan]")) {
+      cancelScanStream();
+      toastMsg = "⏹️ กำลังหยุดสแกนชั่วคราว...";
       rerender();
-      runAutoScan(itemId).then((res) => {
+      return;
+    }
+
+    if (event.target.closest("[data-dismiss-scan-job]")) {
+      clearScanJob();
+      return;
+    }
+
+    if (event.target.closest("[data-resume-scan]")) {
+      if (getState().aiBusy || getState().scanningPara) return;
+      toastMsg = "";
+      runAutoScan(itemId, { resume: true }).then((res) => {
+        if (getActiveItem(getState())?.id !== itemId) return;
+        toastMsg = res.message || "";
+        rerender();
+      });
+      return;
+    }
+
+    if (event.target.closest("[data-scan-selected]")) {
+      if (getState().aiBusy || getState().scanningPara) return;
+      const srcCount = splitParagraphs(itemData.sourceText).length;
+      const selList = [...selectedParas].filter((n) => n >= 0 && n < srcCount).sort((a, b) => a - b);
+      if (selList.length === 0) {
+        toastMsg = "⚠️ กรุณาเลือกย่อหน้าที่ต้องการสแกนก่อนครับ";
+        rerender();
+        return;
+      }
+      toastMsg = "";
+      selectedParas.clear();
+      lastSelectedParaAnchor = null;
+      runAutoScan(itemId, { paraIndices: selList, resume: false }).then((res) => {
+        if (getActiveItem(getState())?.id !== itemId) return;
+        toastMsg = res.message || "";
+        rerender();
+      });
+      return;
+    }
+
+    const scanParaBtn = event.target.closest("[data-scan-para]");
+    if (scanParaBtn) {
+      if (getState().aiBusy || getState().scanningPara) return;
+      const paraIdx = Number(scanParaBtn.dataset.scanPara);
+      if (!Number.isFinite(paraIdx) || paraIdx < 0) return;
+      toastMsg = `⏳ กำลังสแกน Tag & คู่สนทนาย่อหน้า ¶${paraIdx + 1}...`;
+      preserveAnchorAndRun(paraIdx, () => {
+        updateTranslateUI({ activeParaIdx: paraIdx });
+      });
+      runScanSingleParagraph(itemId, paraIdx).then((res) => {
+        if (getActiveItem(getState())?.id !== itemId) return;
+        toastMsg = res.message || "";
+        preserveAnchorAndRun(paraIdx, () => rerender());
+      });
+      return;
+    }
+
+    if (event.target.closest("[data-run-auto]")) {
+      if (getState().aiBusy || getState().scanningPara) return;
+      toastMsg = "";
+      runAutoScan(itemId, { resume: false }).then((res) => {
         if (getActiveItem(getState())?.id !== itemId) return;
         toastMsg = res.message || "";
         rerender();
@@ -5589,7 +5756,7 @@ function attachDelegatedHandlers(container, getCurrentContext) {
         setActiveGroupItem(ctx.groupId, refItem);
       }
       const refData = getTranslateItemData(getState(), refItem);
-      const targetStep = (refData.finalText || refData.aiRawText || "").trim() ? 4 : 2;
+      const targetStep = (refData.finalText || refData.aiRawText || "").trim() ? 3 : 2;
       updateTranslateUI({
         showDialogueStudio: false,
         showTagStudio: false,
@@ -5615,7 +5782,7 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       updateTranslateUI({
         showDialogueStudio: false,
         showTagStudio: false,
-        activeStep: ts.activeStep === 1 || ts.activeStep === 5 ? 2 : ts.activeStep,
+        activeStep: ts.activeStep === 1 || ts.activeStep === 4 ? 2 : ts.activeStep,
         ...(Number.isFinite(targetPara) && targetPara >= 0 ? { activeParaIdx: targetPara } : {}),
       });
       requestAnimationFrame(() => {
@@ -6362,7 +6529,7 @@ export function renderTranslateView(container, state) {
   const group = getActiveGroup(state);
   const item = getActiveItem(state);
   const itemId = item?.id || "";
-  const activeStep = Math.min(5, state.translateState.activeStep || 1);
+  const activeStep = Math.min(4, state.translateState.activeStep || 1);
 
   if (itemId !== lastRenderedItemId) {
     lastRenderedItemId = itemId;
@@ -6495,7 +6662,7 @@ export function renderTranslateView(container, state) {
     return;
   }
 
-  const showFab = activeStep === 4;
+  const showFab = activeStep === 3;
 
   container.innerHTML = `
     <div class="view-header compact-header">

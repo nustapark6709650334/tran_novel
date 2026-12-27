@@ -1,12 +1,12 @@
-import { buildEntityMatcher, replaceEntitiesSinglePass, resolveTraitFormula, computeTraitDelta, parseTraitTokens, formatTraitTokens } from "./utils.js?v=21";
-import { buildLongDemoChapter } from "./demo_long.js?v=21";
+import { buildEntityMatcher, replaceEntitiesSinglePass, resolveTraitFormula, computeTraitDelta, parseTraitTokens, formatTraitTokens } from "./utils.js?v=23";
+import { buildLongDemoChapter } from "./demo_long.js?v=23";
 import {
   isIndexedDBAvailable,
   loadStateFromDB,
   saveDeltaToDB,
   replaceAllInDB,
   estimateStorageUsage,
-} from "./storage_db.js?v=21";
+} from "./storage_db.js?v=23";
 
 export { estimateStorageUsage };
 
@@ -14,6 +14,7 @@ const STORAGE_KEY = "ai_novel_translator_state_v1";
 const GEMINI_KEY_MIRROR = "ai_novel_translator_gemini_v1";
 const TRASH_RETENTION_MS = 60 * 24 * 60 * 60 * 1000; // 60 days (~2 months)
 const TRAIT_CATALOG_VERSION = 4;
+const STEP_PIPELINE_VERSION = 2;
 const MAX_TAG_COMMITS_PER_GROUP = 200;
 export const BACKUP_SCHEMA_VERSION = 2;
 
@@ -63,6 +64,8 @@ const DEFAULT_STATE = {
   },
   aiBusy: false,
   translateJob: null,
+  scanJob: null,
+  scanningPara: null,
   retranslatingPara: null,
   batchParaJob: null,
   backendOnline: false,
@@ -70,6 +73,7 @@ const DEFAULT_STATE = {
   saveStatus: "saved", // "saving" | "saved" | "error"
   storageWarning: "",
   translateState: {
+    stepPipelineVersion: STEP_PIPELINE_VERSION,
     activeStep: 1,
     stepByItem: {},
     pipelineMode: "manual", // "manual" | "auto"
@@ -397,22 +401,29 @@ function findItemObject(s, itemId) {
   return null;
 }
 
+function migrateLegacyStep(n) {
+  const num = Number(n);
+  if (!Number.isInteger(num) || num < 1) return 1;
+  if (num >= 5) return 4;
+  if (num === 4) return 3;
+  return num;
+}
+
 function resolveStepForItem(s, itemId) {
   if (!itemId) return 1;
   const saved = Number(s?.translateState?.stepByItem?.[itemId]);
-  if (Number.isInteger(saved) && saved >= 1 && saved <= 5) return saved;
+  if (Number.isInteger(saved) && saved >= 1 && saved <= 4) return saved;
   const found = findItemObject(s, itemId);
-  if (found?.item?.status === "done") return 5;
+  if (found?.item?.status === "done") return 4;
   const data = s?.translateState?.byItem?.[itemId];
-  if ((data?.finalText || data?.aiRawText || "").trim()) return 4;
+  if ((data?.finalText || data?.aiRawText || "").trim()) return 3;
   if ((data?.sourceText || "").trim()) return 2;
   return 1;
 }
 
 function layerPatchForStep(step) {
   if (step === 2) return { leftLayer: "source", rightLayer: "tagged", singleLayer: "tagged", prevSingleLayer: "source" };
-  if (step === 3) return { leftLayer: "tagged", rightLayer: "ai_raw", singleLayer: "ai_raw", prevSingleLayer: "tagged" };
-  if (step === 4) return { leftLayer: "tagged", rightLayer: "final", singleLayer: "final", prevSingleLayer: "tagged" };
+  if (step === 3) return { leftLayer: "tagged", rightLayer: "final", singleLayer: "final", prevSingleLayer: "tagged" };
   return {};
 }
 
@@ -568,6 +579,18 @@ function hydrateStateFromRaw(parsed, { preserveGemini = null, preserveBackend = 
     }
   }
 
+  const prevStepVer = Number(parsed.translateState?.stepPipelineVersion || 1);
+  const migratedStepByItem = {};
+  for (const [k, v] of Object.entries(mergedStepByItem)) {
+    migratedStepByItem[k] = prevStepVer < STEP_PIPELINE_VERSION ? migrateLegacyStep(v) : Math.min(4, Math.max(1, Number(v) || 1));
+  }
+  const migratedActiveStep =
+    parsed.translateState?.activeStep !== undefined
+      ? prevStepVer < STEP_PIPELINE_VERSION
+        ? migrateLegacyStep(parsed.translateState.activeStep)
+        : Math.min(4, Math.max(1, Number(parsed.translateState.activeStep) || 1))
+      : base.translateState.activeStep;
+
   const hydrated = {
     ...base,
     ...parsed,
@@ -576,6 +599,8 @@ function hydrateStateFromRaw(parsed, { preserveGemini = null, preserveBackend = 
     gemini: baseGemini,
     aiBusy: false,
     translateJob: null,
+    scanJob: null,
+    scanningPara: null,
     retranslatingPara: null,
     batchParaJob: null,
     backendOnline: preserveBackend ? Boolean(state?.backendOnline) : false,
@@ -583,6 +608,14 @@ function hydrateStateFromRaw(parsed, { preserveGemini = null, preserveBackend = 
     translateState: {
       ...base.translateState,
       ...(parsed.translateState || {}),
+      stepPipelineVersion: STEP_PIPELINE_VERSION,
+      activeStep: migratedActiveStep,
+      ...(prevStepVer < STEP_PIPELINE_VERSION && migratedActiveStep === 3
+        ? {
+            rightLayer: parsed.translateState?.rightLayer === "ai_raw" ? "final" : parsed.translateState?.rightLayer || base.translateState.rightLayer,
+            singleLayer: parsed.translateState?.singleLayer === "ai_raw" ? "final" : parsed.translateState?.singleLayer || base.translateState.singleLayer,
+          }
+        : {}),
       traitCatalogVersion: TRAIT_CATALOG_VERSION,
       relationTimelinesByGroup:
         parsed.translateState?.relationTimelinesByGroup &&
@@ -590,7 +623,7 @@ function hydrateStateFromRaw(parsed, { preserveGemini = null, preserveBackend = 
           ? parsed.translateState.relationTimelinesByGroup
           : {},
       tagCommitsByGroup: hydratedTagCommits,
-      stepByItem: mergedStepByItem,
+      stepByItem: migratedStepByItem,
       tagCategories:
         Array.isArray(parsed.translateState?.tagCategories) && parsed.translateState.tagCategories.length
           ? parsed.translateState.tagCategories
@@ -645,6 +678,8 @@ function extractPersistParts(s) {
   delete metaSnapshot.backendOnline;
   delete metaSnapshot.aiBusy;
   delete metaSnapshot.translateJob;
+  delete metaSnapshot.scanJob;
+  delete metaSnapshot.scanningPara;
   delete metaSnapshot.retranslatingPara;
   delete metaSnapshot.batchParaJob;
   delete metaSnapshot.sidebarSearch;
@@ -962,7 +997,10 @@ export async function importFullVaultBackup(parsed, { mode = "merge" } = {}) {
   const nextStyles = structuredClone(state.translateState?.speechStylePresets || []);
   const nextRels = structuredClone(state.translateState?.relationPresets || []);
   const nextRelTl = structuredClone(state.translateState?.relationTimelinesByGroup || {});
+  const nextTagCommits = structuredClone(state.translateState?.tagCommitsByGroup || {});
   const nextTrash = structuredClone(state.trash || []);
+  const inStepVer = Number(inData.translateState?.stepPipelineVersion || 1);
+  const normInStep = (v) => (inStepVer < STEP_PIPELINE_VERSION ? migrateLegacyStep(v) : Math.min(4, Math.max(1, Number(v) || 1)));
 
   const catIds = new Set(nextCatList.map((c) => c.id));
   for (const c of inData.translateState?.tagCategories || []) {
@@ -1015,7 +1053,7 @@ export async function importFullVaultBackup(parsed, { mode = "merge" } = {}) {
         targetGroup.items.push(structuredClone(item));
         existingIds.add(item.id);
         if (inDataItem) nextByItem[item.id] = structuredClone(inDataItem);
-        if (inSteps[item.id]) nextStepByItem[item.id] = inSteps[item.id];
+        if (inSteps[item.id]) nextStepByItem[item.id] = normInStep(inSteps[item.id]);
         addedChapters += 1;
       } else if (inDataItem) {
         const curJson = JSON.stringify(nextByItem[item.id] || {});
@@ -1028,7 +1066,7 @@ export async function importFullVaultBackup(parsed, { mode = "merge" } = {}) {
             title: `${item.title || item.code || item.id} (นำเข้า)`,
           });
           nextByItem[copyId] = structuredClone(inDataItem);
-          if (inSteps[item.id]) nextStepByItem[copyId] = inSteps[item.id];
+          if (inSteps[item.id]) nextStepByItem[copyId] = normInStep(inSteps[item.id]);
           copiedChapters += 1;
         }
       }
@@ -1046,6 +1084,19 @@ export async function importFullVaultBackup(parsed, { mode = "merge" } = {}) {
       }
     }
     nextRelTl[gId] = curList;
+  }
+
+  for (const [gId, list] of Object.entries(inData.translateState?.tagCommitsByGroup || {})) {
+    if (!Array.isArray(list)) continue;
+    const curList = nextTagCommits[gId] || [];
+    const seen = new Set(curList.map((c) => c.id));
+    for (const c of list) {
+      if (c?.id && !seen.has(c.id)) {
+        seen.add(c.id);
+        curList.push(structuredClone(c));
+      }
+    }
+    nextTagCommits[gId] = curList.slice(0, MAX_TAG_COMMITS_PER_GROUP);
   }
 
   const trashIds = new Set(nextTrash.map((t) => t.trashId));
@@ -1077,6 +1128,7 @@ export async function importFullVaultBackup(parsed, { mode = "merge" } = {}) {
       speechStylePresets: nextStyles,
       relationPresets: nextRels,
       relationTimelinesByGroup: nextRelTl,
+      tagCommitsByGroup: nextTagCommits,
       stepByItem: nextStepByItem,
       byItem: nextByItem,
     },
@@ -1841,12 +1893,17 @@ export function getTranslateItemData(s = state, itemId) {
 }
 
 export function updateTranslateUI(patch, { silent = false } = {}) {
+  const prevStep = state.translateState.activeStep;
+  const clamped = "activeStep" in patch
+    ? Math.min(4, Math.max(1, Number(patch.activeStep) || 1))
+    : prevStep;
+  const autoLayers = "activeStep" in patch && clamped !== prevStep ? layerPatchForStep(clamped) : {};
   const nextTs = {
     ...state.translateState,
+    ...autoLayers,
     ...patch,
   };
   if ("activeStep" in patch) {
-    const clamped = Math.min(5, Math.max(1, Number(patch.activeStep) || 1));
     nextTs.activeStep = clamped;
     const activeItemId = state.modes?.translate?.activeItemId;
     if (activeItemId) {
@@ -1912,11 +1969,12 @@ function patchTranslateItem(itemId, updater) {
 }
 
 export function setTranslateStep(step) {
-  const clamped = Math.min(5, Math.max(1, Number(step) || 1));
+  const clamped = Math.min(4, Math.max(1, Number(step) || 1));
   const activeItemId = state.modes?.translate?.activeItemId;
   setState({
     translateState: {
       ...state.translateState,
+      ...layerPatchForStep(clamped),
       activeStep: clamped,
       ...(activeItemId
         ? { stepByItem: { ...(state.translateState.stepByItem || {}), [activeItemId]: clamped } }
@@ -3900,53 +3958,51 @@ export async function testGeminiConnection(apiKey, model) {
   return res.json();
 }
 
-export async function runAutoScan(itemId) {
-  const data = getTranslateItemData(state, itemId);
-  if (!splitParagraphs(data.sourceText).length) {
-    return { ok: false, message: "⚠️ กรุณาวางข้อความต้นฉบับก่อนสแกนครับ" };
-  }
+let activeScanAbort = null;
 
-  if (!isGeminiReady(state)) {
-    const entCount = data.entities?.length || 0;
-    const dlgCount = data.dialogues?.length || 0;
-    const log = `🧪 [Demo Scan] ตรวจพบ Tag คำเฉพาะ ${entCount} คำ และคู่สนทนา ${dlgCount} บทพูดในตอนนี้ (ใส่ Gemini API Key เพื่อสแกนคำใหม่ด้วย AI จริง)`;
-    setState({
-      translateState: {
-        ...state.translateState,
-        autoCheckLog: log,
-        activeStep: 2,
+export function cancelScanStream() {
+  if (activeScanAbort) {
+    activeScanAbort.abort();
+    activeScanAbort = null;
+  }
+  const job = state.scanJob;
+  if (job && job.status === "running") {
+    setState(
+      {
+        aiBusy: false,
+        scanJob: {
+          ...job,
+          status: "cancelled",
+          failedOffset: job.completedCount || 0,
+        },
       },
-    });
-    return { ok: true, demo: true, message: log };
+      { persist: false }
+    );
   }
+}
 
-  const meta = findTranslateItemMeta(itemId);
-  setState({ aiBusy: true }, { persist: false });
-  try {
-    const res = await fetch("/api/translate/scan", {
-      method: "POST",
-      headers: buildApiHeaders(),
-      body: JSON.stringify({
-        sourceText: data.sourceText,
-        language: meta.groupTag || "AUTO",
-        existingEntities: data.entities || [],
-        model: state.gemini.model,
-      }),
-    });
-    if (!res.ok) throw new Error(await readApiError(res));
-    const result = await res.json();
+export function clearScanJob() {
+  if (state.scanJob?.status === "running") return;
+  setState({ scanJob: null }, { persist: false });
+}
 
-    const existingSources = new Set((data.entities || []).map((e) => e.source.toLowerCase()));
-    const newEntities = (result.entities || [])
-      .filter((e) => e.source && !existingSources.has(e.source.toLowerCase()))
-      .map((e) => ({
+function mergeScannedBatchIntoItem(itemId, rawEntities, rawDialogues, { modelLabel = "", fallbackParaIdx = null } = {}) {
+  const curData = getTranslateItemData(state, itemId);
+  const existingSources = new Set((curData.entities || []).map((e) => (e.source || "").trim().toLowerCase()));
+  const newEntities = (Array.isArray(rawEntities) ? rawEntities : [])
+    .filter((e) => e?.source && e?.target && !existingSources.has(String(e.source).trim().toLowerCase()))
+    .map((e) => {
+      const catId = e.categoryId || "char";
+      const src = String(e.source).trim();
+      existingSources.add(src.toLowerCase());
+      return {
         id: `ent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-        source: e.source,
-        target: e.target,
-        categoryId: e.categoryId || "char",
-        gender: e.categoryId === "char" ? e.gender || "ไม่ระบุ" : "",
-        defaultStyle: e.categoryId === "char" ? e.defaultStyle || "" : "",
-        ...(e.categoryId === "char"
+        source: src,
+        target: String(e.target).trim(),
+        categoryId: catId,
+        gender: catId === "char" ? e.gender || "ไม่ระบุ" : "",
+        defaultStyle: catId === "char" ? e.defaultStyle || "" : "",
+        ...(catId === "char"
           ? {
               defaultSelfPronoun: e.defaultSelfPronoun || "",
               defaultParticle: e.defaultParticle || "",
@@ -3958,86 +4014,655 @@ export async function runAutoScan(itemId) {
         aliases: "",
         caseSensitive: false,
         scope: "group",
-      }));
+      };
+    });
 
-    const existingQuotes = new Set((data.dialogues || []).map((d) => d.quote.toLowerCase()));
-    const newDialogues = (result.dialogues || [])
-      .filter((d) => d.quote && !existingQuotes.has(d.quote.toLowerCase()))
-      .map((d) => ({
+  const existingQuotes = new Set((curData.dialogues || []).map((d) => (d.quote || "").trim().toLowerCase()));
+  const newDialogues = (Array.isArray(rawDialogues) ? rawDialogues : [])
+    .filter((d) => d?.quote && !existingQuotes.has(String(d.quote).trim().toLowerCase()))
+    .map((d) => {
+      const quote = String(d.quote).trim();
+      existingQuotes.add(quote.toLowerCase());
+      const speaker = String(d.speaker || "?").trim() || "?";
+      const listener = String(d.listener || "?").trim() || "?";
+      const charEnt = speaker !== "?" ? findCharacterEntity(state, itemId, speaker) : null;
+      const savedProf = speaker !== "?" && listener !== "?" ? findBookDialogueProfile(state, speaker, listener, itemId) : null;
+      const rawGender = String(d.gender || "ไม่ระบุ").trim();
+      const gender =
+        rawGender && rawGender !== "ไม่ระบุ"
+          ? rawGender
+          : charEnt?.gender && charEnt.gender !== "ไม่ระบุ"
+            ? charEnt.gender
+            : savedProf?.gender || "ไม่ระบุ";
+      return {
         id: `dlg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-        quote: d.quote,
-        speaker: d.speaker || "?",
-        listener: d.listener || "?",
-        gender: d.gender || "ไม่ระบุ",
-        relation: d.relation || "เท่าเทียม / เพื่อน",
-        speechStyle: d.speechStyle || "",
-        selfPronoun: (d.selfPronoun || "").trim(),
-        addressTerm: (d.addressTerm || "").trim(),
-        particle: (d.particle || "").trim(),
-      }));
+        quote,
+        speaker,
+        listener,
+        gender,
+        relation: String(d.relation || savedProf?.relation || "").trim(),
+        speechStyle: String(d.speechStyle ?? savedProf?.speechStyle ?? "").trim(),
+        selfPronoun: String(d.selfPronoun ?? savedProf?.selfPronoun ?? "").trim(),
+        addressTerm: String(d.addressTerm ?? savedProf?.addressTerm ?? "").trim(),
+        particle: String(d.particle ?? savedProf?.particle ?? "").trim(),
+      };
+    });
 
-    const log = `✅ [${result.model}] ${result.summary || `เพิ่มคำเฉพาะ ${newEntities.length} คำ และบทพูด ${newDialogues.length} ประโยค`}`;
-    const scanGroup = findGroupForItem(state, itemId);
-    const nextByItem = { ...state.translateState.byItem };
-    const targetIds = scanGroup?.items?.length ? scanGroup.items.map((i) => i.id) : [itemId];
-    for (const tid of targetIds) {
-      const cur = getTranslateItemData(state, tid);
-      if (tid === itemId) {
-        nextByItem[tid] = {
-          ...cur,
-          entities: [...(cur.entities || []), ...newEntities],
-          dialogues: [...(cur.dialogues || []), ...newDialogues],
-        };
-      } else if (newEntities.length > 0) {
-        const curSrc = new Set((cur.entities || []).map((e) => (e.source || "").toLowerCase()));
-        const toAdd = newEntities
-          .filter((e) => !curSrc.has(e.source.toLowerCase()))
-          .map((e) => ({ ...structuredClone(e), id: `ent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}` }));
-        if (toAdd.length > 0) {
-          nextByItem[tid] = { ...cur, entities: [...(cur.entities || []), ...toAdd] };
-        }
+  if (newEntities.length === 0 && newDialogues.length === 0) {
+    return { addedEntities: 0, addedDialogues: 0 };
+  }
+
+  const scanGroup = findGroupForItem(state, itemId);
+  const nextByItem = { ...state.translateState.byItem };
+  const targetIds = scanGroup?.items?.length ? scanGroup.items.map((i) => i.id) : [itemId];
+  for (const tid of targetIds) {
+    const cur = getTranslateItemData(state, tid);
+    if (tid === itemId) {
+      nextByItem[tid] = {
+        ...cur,
+        entities: [...(cur.entities || []), ...newEntities],
+        dialogues: [...(cur.dialogues || []), ...newDialogues],
+      };
+    } else if (newEntities.length > 0) {
+      const curSrc = new Set((cur.entities || []).map((e) => (e.source || "").toLowerCase()));
+      const toAdd = newEntities
+        .filter((e) => !curSrc.has(e.source.toLowerCase()))
+        .map((e) => ({ ...structuredClone(e), id: `ent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}` }));
+      if (toAdd.length > 0) {
+        nextByItem[tid] = { ...cur, entities: [...(cur.entities || []), ...toAdd] };
       }
     }
-    const scanCommits = scanGroup?.id
-      ? newEntities.map((e, i) => ({
-          id: `tc_${Date.now().toString(36)}_scan_${i}_${Math.random().toString(36).slice(2, 5)}`,
-          groupId: scanGroup.id,
-          action: "ai_scan",
-          timestamp: Date.now(),
-          source: e.source,
-          target: e.target,
-          categoryId: e.categoryId,
-          scope: e.scope === "chapter" ? "chapter" : "group",
-          summary: `AI สแกนเพิ่ม Tag ใหม่ (${result.model})`,
-          diffs: [
-            { field: "คำแปล", text: `${e.source} → ${e.target}` },
-            ...(e.note ? [{ field: "บริบท", text: e.note }] : []),
-          ],
-          traitDelta: e.defaultStyle || "",
-          skillDelta: "",
-          refItemId: itemId,
-          refParaIdx: findParaIdxForEntity(data.sourceText, e.source, e.aliases, null),
-          refQuote: e.source,
-          beforeSnapshot: null,
-          afterSnapshot: buildEntitySnapshot(e),
-        }))
-      : [];
-    setState({
-      aiBusy: false,
-      translateJob: null,
-      retranslatingPara: null,
-      translateState: {
-        ...state.translateState,
-        autoCheckLog: log,
-        activeStep: 2,
-        tagCommitsByGroup: appendCommitsToMap(state.translateState.tagCommitsByGroup, scanGroup?.id || "", scanCommits),
-        byItem: nextByItem,
+  }
+  const scanCommits = scanGroup?.id
+    ? newEntities.map((e, i) => ({
+        id: `tc_${Date.now().toString(36)}_scan_${i}_${Math.random().toString(36).slice(2, 5)}`,
+        groupId: scanGroup.id,
+        action: "ai_scan",
+        timestamp: Date.now(),
+        source: e.source,
+        target: e.target,
+        categoryId: e.categoryId,
+        scope: e.scope === "chapter" ? "chapter" : "group",
+        summary: `AI สแกนเพิ่ม Tag ใหม่${modelLabel ? ` (${modelLabel})` : ""}`,
+        diffs: [
+          { field: "คำแปล", text: `${e.source} → ${e.target}` },
+          ...(e.note ? [{ field: "บริบท", text: e.note }] : []),
+        ],
+        traitDelta: e.defaultStyle || "",
+        skillDelta: "",
+        refItemId: itemId,
+        refParaIdx: findParaIdxForEntity(curData.sourceText, e.source, e.aliases, fallbackParaIdx),
+        refQuote: e.source,
+        beforeSnapshot: null,
+        afterSnapshot: buildEntitySnapshot(e),
+      }))
+    : [];
+
+  setState({
+    translateState: {
+      ...state.translateState,
+      tagCommitsByGroup: appendCommitsToMap(state.translateState.tagCommitsByGroup, scanGroup?.id || "", scanCommits),
+      byItem: nextByItem,
+    },
+  });
+  return { addedEntities: newEntities.length, addedDialogues: newDialogues.length };
+}
+
+function extractDemoScanCandidates(srcParas, chunkIndices, curEntities, curDialogues) {
+  const existingQuotes = new Set((curDialogues || []).map((d) => (d.quote || "").trim().toLowerCase()));
+  const chars = (curEntities || []).filter((e) => e.categoryId === "char" && e.source);
+  const dialogues = [];
+  const quoteRe = /["“]([^"”]{8,220})["”]|「([^」]{6,220})」/g;
+
+  for (const idx of chunkIndices) {
+    const pText = srcParas[idx] || "";
+    if (!pText) continue;
+    let m;
+    quoteRe.lastIndex = 0;
+    while ((m = quoteRe.exec(pText)) !== null) {
+      const quote = (m[1] || m[2] || "").trim();
+      const qKey = quote.toLowerCase();
+      if (!quote || existingQuotes.has(qKey)) continue;
+      existingQuotes.add(qKey);
+      const mentioned = chars.filter((c) => pText.toLowerCase().includes(c.source.toLowerCase()));
+      const speaker = mentioned[0]?.source || "?";
+      const listener = mentioned[1]?.source || "?";
+      dialogues.push({
+        quote,
+        speaker,
+        listener,
+        gender: mentioned[0]?.gender || "ไม่ระบุ",
+        relation: "",
+        speechStyle: "",
+        selfPronoun: "",
+        addressTerm: "",
+        particle: "",
+      });
+    }
+  }
+  return { entities: [], dialogues };
+}
+
+export async function runAutoScan(itemId, { paraIndices = null, resume = false } = {}) {
+  if (state.aiBusy || state.scanningPara) {
+    return { ok: false, message: "⏳ กำลังประมวลผลอยู่ กรุณารอสักครู่หรือกดยกเลิกก่อน" };
+  }
+  const data = getTranslateItemData(state, itemId);
+  const srcParas = splitParagraphs(data.sourceText);
+  if (!srcParas.length) {
+    return { ok: false, message: "⚠️ กรุณาวางข้อความต้นฉบับก่อนสแกนครับ" };
+  }
+
+  const prevJob = state.scanJob;
+  const canResume =
+    resume &&
+    prevJob &&
+    prevJob.itemId === itemId &&
+    Array.isArray(prevJob.paraIndices) &&
+    prevJob.failedOffset > 0 &&
+    prevJob.failedOffset < prevJob.paraIndices.length;
+
+  let targetIndices;
+  let isSubset = false;
+  if (canResume) {
+    targetIndices = [...prevJob.paraIndices];
+    isSubset = Boolean(prevJob.isSubset);
+  } else if (Array.isArray(paraIndices) && paraIndices.length > 0) {
+    targetIndices = [...new Set(paraIndices.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n < srcParas.length))].sort((a, b) => a - b);
+    isSubset = true;
+  } else {
+    targetIndices = srcParas.map((_, i) => i);
+    isSubset = false;
+  }
+
+  if (targetIndices.length === 0) {
+    return { ok: false, message: "⚠️ ไม่พบย่อหน้าที่เลือกสำหรับสแกน" };
+  }
+
+  const batchSize = isSubset ? 10 : 12;
+  const totalTarget = targetIndices.length;
+  const totalBatches = Math.ceil(totalTarget / batchSize);
+  const startOffset = canResume ? prevJob.failedOffset : 0;
+  let addedEntitiesTotal = canResume ? Number(prevJob.addedEntities || 0) : 0;
+  let addedDialoguesTotal = canResume ? Number(prevJob.addedDialogues || 0) : 0;
+
+  const abortCtrl = new AbortController();
+  activeScanAbort = abortCtrl;
+  const isDemo = !isGeminiReady(state);
+  const activeModel = isDemo ? "Demo Mode" : state.gemini.model;
+
+  setState(
+    {
+      aiBusy: true,
+      scanJob: {
+        itemId,
+        status: "running",
+        demo: isDemo,
+        isSubset,
+        model: activeModel,
+        paraIndices: targetIndices,
+        totalTarget,
+        completedCount: startOffset,
+        currentBatch: Math.floor(startOffset / batchSize) + 1,
+        totalBatches,
+        fromPara: targetIndices[startOffset] ?? 0,
+        toPara: targetIndices[Math.min(startOffset + batchSize, totalTarget) - 1] ?? 0,
+        failedOffset: startOffset,
+        addedEntities: addedEntitiesTotal,
+        addedDialogues: addedDialoguesTotal,
+        errorMessage: "",
       },
+    },
+    { persist: false }
+  );
+
+  if (isDemo) {
+    try {
+      for (let offset = startOffset; offset < totalTarget; offset += batchSize) {
+        const chunkIndices = targetIndices.slice(offset, offset + batchSize);
+        const batchNum = Math.floor(offset / batchSize) + 1;
+        setState(
+          {
+            scanJob: {
+              ...state.scanJob,
+              status: "running",
+              currentBatch: batchNum,
+              fromPara: chunkIndices[0],
+              toPara: chunkIndices[chunkIndices.length - 1],
+              completedCount: offset,
+              failedOffset: offset,
+            },
+          },
+          { persist: false }
+        );
+        await abortableSleep(140, abortCtrl.signal);
+        const fresh = getTranslateItemData(state, itemId);
+        const demoRes = extractDemoScanCandidates(srcParas, chunkIndices, fresh.entities, fresh.dialogues);
+        const merged = mergeScannedBatchIntoItem(itemId, demoRes.entities, demoRes.dialogues, {
+          modelLabel: "Demo Scan",
+          fallbackParaIdx: chunkIndices[0],
+        });
+        addedEntitiesTotal += merged.addedEntities;
+        addedDialoguesTotal += merged.addedDialogues;
+        setState(
+          {
+            scanJob: {
+              ...state.scanJob,
+              completedCount: offset + chunkIndices.length,
+              failedOffset: offset + chunkIndices.length,
+              addedEntities: addedEntitiesTotal,
+              addedDialogues: addedDialoguesTotal,
+            },
+          },
+          { persist: false }
+        );
+      }
+      const latestData = getTranslateItemData(state, itemId);
+      const log =
+        addedDialoguesTotal > 0 || addedEntitiesTotal > 0
+          ? `🧪 [Demo Scan] สแกนครบ ${totalTarget} ย่อหน้า · เพิ่มคำเฉพาะ ${addedEntitiesTotal} คำ และบทพูด ${addedDialoguesTotal} ประโยค (ใส่ Gemini API Key เพื่อสแกนคำเฉพาะใหม่ด้วย AI จริง)`
+          : `🧪 [Demo Scan] สแกนครบ ${totalTarget} ย่อหน้า — มี Tag ${(latestData.entities || []).length} คำ และคู่สนทนา ${(latestData.dialogues || []).length} บทพูดอยู่แล้ว (ใส่ Gemini API Key เพื่อสแกนด้วย AI จริง)`;
+      const isStillViewing = getActiveItem(state)?.id === itemId;
+      setState(
+        {
+          aiBusy: false,
+          scanJob: {
+            ...state.scanJob,
+            status: "done",
+            completedCount: totalTarget,
+            failedOffset: totalTarget,
+            addedEntities: addedEntitiesTotal,
+            addedDialogues: addedDialoguesTotal,
+            errorMessage: "",
+          },
+          ...(isStillViewing
+            ? {
+                translateState: {
+                  ...state.translateState,
+                  autoCheckLog: log,
+                },
+              }
+            : {}),
+        },
+        { persist: false }
+      );
+      return { ok: true, demo: true, addedEntities: addedEntitiesTotal, addedDialogues: addedDialoguesTotal, message: log };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        const doneCount = state.scanJob?.completedCount ?? startOffset;
+        setState(
+          {
+            aiBusy: false,
+            scanJob: {
+              ...state.scanJob,
+              status: "cancelled",
+              failedOffset: doneCount,
+            },
+          },
+          { persist: false }
+        );
+        return {
+          ok: false,
+          cancelled: true,
+          message: `⏹️ หยุดสแกนชั่วคราวแล้ว (เก็บแล้ว +${addedEntitiesTotal} Tag, +${addedDialoguesTotal} บทพูด · สแกนต่อได้)`,
+        };
+      }
+      setState(
+        {
+          aiBusy: false,
+          scanJob: {
+            ...state.scanJob,
+            status: "error",
+            errorMessage: err?.message || "Unknown error",
+          },
+        },
+        { persist: false }
+      );
+      return { ok: false, message: `❌ สแกนจำลองไม่สำเร็จ: ${err?.message || err}` };
+    } finally {
+      if (activeScanAbort === abortCtrl) activeScanAbort = null;
+    }
+  }
+
+  // Real Gemini SSE Streaming Scan
+  const meta = findTranslateItemMeta(itemId);
+  let lastFailedOffset = startOffset;
+  let lastBatchNum = Math.floor(startOffset / batchSize) + 1;
+
+  try {
+    const res = await fetch("/api/translate/scan-stream", {
+      method: "POST",
+      headers: buildApiHeaders(),
+      signal: abortCtrl.signal,
+      body: JSON.stringify({
+        sourceText: data.sourceText,
+        language: meta.groupTag || "AUTO",
+        existingEntities: getTranslateItemData(state, itemId).entities || [],
+        tagCategories: state.translateState?.tagCategories || [],
+        paraIndices: isSubset ? targetIndices : null,
+        startOffset,
+        model: state.gemini.model,
+      }),
     });
-    return { ok: true, demo: false, message: log };
+    if (!res.ok) throw new Error(await readApiError(res));
+    if (!res.body) throw new Error("เบราว์เซอร์ไม่รองรับ Streaming Response");
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let finalOutcome = null;
+
+    const handleEvent = (ev) => {
+      if (!ev || typeof ev !== "object") return;
+      if (ev.type === "start") {
+        setState(
+          {
+            scanJob: {
+              ...state.scanJob,
+              status: "running",
+              totalTarget: ev.totalTarget || totalTarget,
+              totalBatches: ev.totalBatches || totalBatches,
+              model: ev.model || activeModel,
+            },
+          },
+          { persist: false }
+        );
+      } else if (ev.type === "batch_start") {
+        lastFailedOffset = ev.completedCount ?? lastFailedOffset;
+        lastBatchNum = ev.batch || lastBatchNum;
+        setState(
+          {
+            scanJob: {
+              ...state.scanJob,
+              status: "running",
+              currentBatch: lastBatchNum,
+              totalBatches: ev.totalBatches || totalBatches,
+              fromPara: ev.fromPara ?? 0,
+              toPara: ev.toPara ?? 0,
+              completedCount: ev.completedCount ?? state.scanJob?.completedCount ?? 0,
+              failedOffset: lastFailedOffset,
+            },
+          },
+          { persist: false }
+        );
+      } else if (ev.type === "batch_done") {
+        const merged = mergeScannedBatchIntoItem(itemId, ev.entities, ev.dialogues, {
+          modelLabel: ev.model || activeModel,
+          fallbackParaIdx: ev.fromPara ?? null,
+        });
+        addedEntitiesTotal += merged.addedEntities;
+        addedDialoguesTotal += merged.addedDialogues;
+        const doneCount = ev.completedCount ?? (lastFailedOffset + (ev.paraIndices?.length || 0));
+        lastFailedOffset = doneCount;
+        setState(
+          {
+            scanJob: {
+              ...state.scanJob,
+              completedCount: doneCount,
+              failedOffset: doneCount,
+              addedEntities: addedEntitiesTotal,
+              addedDialogues: addedDialoguesTotal,
+            },
+          },
+          { persist: false }
+        );
+      } else if (ev.type === "error") {
+        const failOff = ev.failedOffset ?? lastFailedOffset;
+        setState(
+          {
+            aiBusy: false,
+            scanJob: {
+              ...state.scanJob,
+              status: "error",
+              currentBatch: ev.failedBatch || lastBatchNum,
+              completedCount: ev.completedCount ?? state.scanJob?.completedCount ?? 0,
+              failedOffset: failOff,
+              errorMessage: ev.message || "เกิดข้อผิดพลาดระหว่างสแกน",
+            },
+          },
+          { persist: false }
+        );
+        finalOutcome = {
+          ok: false,
+          resumable: failOff > 0 && failOff < totalTarget,
+          message: `❌ ${ev.message || "สแกนไม่สำเร็จ"}`,
+        };
+      } else if (ev.type === "complete") {
+        const usedModel = ev.model || activeModel;
+        const log = `✅ [${usedModel}] สแกนครบ ${totalTarget} ย่อหน้า · เพิ่มคำเฉพาะใหม่ ${addedEntitiesTotal} คำ และบทพูด ${addedDialoguesTotal} ประโยค`;
+        const isStillViewing = getActiveItem(state)?.id === itemId;
+        setState(
+          {
+            aiBusy: false,
+            scanJob: {
+              ...state.scanJob,
+              status: "done",
+              completedCount: totalTarget,
+              failedOffset: totalTarget,
+              addedEntities: addedEntitiesTotal,
+              addedDialogues: addedDialoguesTotal,
+              errorMessage: "",
+            },
+            ...(isStillViewing
+              ? {
+                  translateState: {
+                    ...state.translateState,
+                    autoCheckLog: log,
+                  },
+                }
+              : {}),
+          },
+          { persist: false }
+        );
+        finalOutcome = {
+          ok: true,
+          demo: false,
+          addedEntities: addedEntitiesTotal,
+          addedDialogues: addedDialoguesTotal,
+          message: log,
+        };
+      }
+    };
+
+    const flushBuffer = (rawBuf) => {
+      const blocks = rawBuf.split(/\n\n/);
+      const tail = blocks.pop() || "";
+      for (const block of blocks) {
+        const dataLines = block
+          .split("\n")
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => l.slice(5).trim());
+        if (!dataLines.length) continue;
+        try {
+          handleEvent(JSON.parse(dataLines.join("\n")));
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      }
+      return tail;
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      buffer = flushBuffer(buffer);
+      if (finalOutcome) break;
+    }
+    if (!finalOutcome && buffer.trim()) {
+      flushBuffer(`${buffer}\n\n`);
+    }
+    if (finalOutcome) return finalOutcome;
+
+    setState(
+      {
+        aiBusy: false,
+        scanJob: {
+          ...state.scanJob,
+          status: "error",
+          failedOffset: lastFailedOffset,
+          errorMessage: "การเชื่อมต่อขาดหายก่อนสแกนจบ — กด 'สแกนต่อ' เพื่อทำต่อจากจุดเดิมได้",
+        },
+      },
+      { persist: false }
+    );
+    return {
+      ok: false,
+      resumable: lastFailedOffset > 0 && lastFailedOffset < totalTarget,
+      message: "⚠️ การเชื่อมต่อขาดหายก่อนสแกนจบ — กดสแกนต่อได้",
+    };
   } catch (err) {
-    setState({ aiBusy: false }, { persist: false });
-    return { ok: false, message: `❌ สแกนด้วย Gemini ไม่สำเร็จ: ${err.message}` };
+    if (err?.name === "AbortError") {
+      setState(
+        {
+          aiBusy: false,
+          scanJob: {
+            ...state.scanJob,
+            status: "cancelled",
+            failedOffset: lastFailedOffset,
+          },
+        },
+        { persist: false }
+      );
+      return {
+        ok: false,
+        cancelled: true,
+        message: `⏹️ หยุดสแกนชั่วคราว (เก็บแล้ว +${addedEntitiesTotal} Tag, +${addedDialoguesTotal} บทพูด)`,
+      };
+    }
+    setState(
+      {
+        aiBusy: false,
+        scanJob: {
+          ...state.scanJob,
+          status: "error",
+          failedOffset: lastFailedOffset,
+          errorMessage: err?.message || "Unknown error",
+        },
+      },
+      { persist: false }
+    );
+    return {
+      ok: false,
+      resumable: lastFailedOffset > 0 && lastFailedOffset < totalTarget,
+      message: `❌ สแกนด้วย Gemini ไม่สำเร็จ: ${err?.message || err}`,
+    };
+  } finally {
+    if (activeScanAbort === abortCtrl) activeScanAbort = null;
+  }
+}
+
+export async function runScanSingleParagraph(itemId, paraIdx) {
+  if (state.aiBusy || state.scanningPara) {
+    return { ok: false, message: "⏳ กรุณารอให้งาน AI ปัจจุบันเสร็จก่อนครับ" };
+  }
+  const data = getTranslateItemData(state, itemId);
+  const srcParas = splitParagraphs(data.sourceText);
+  if (!Number.isInteger(paraIdx) || paraIdx < 0 || paraIdx >= srcParas.length) {
+    return { ok: false, message: `⚠️ ไม่พบข้อความต้นฉบับในย่อหน้า ¶${paraIdx + 1}` };
+  }
+
+  setState({ scanningPara: { itemId, paraIdx } }, { persist: false });
+
+  if (!isGeminiReady(state)) {
+    try {
+      await new Promise((r) => setTimeout(r, 180));
+      const fresh = getTranslateItemData(state, itemId);
+      const demoRes = extractDemoScanCandidates(srcParas, [paraIdx], fresh.entities, fresh.dialogues);
+      const merged = mergeScannedBatchIntoItem(itemId, demoRes.entities, demoRes.dialogues, {
+        modelLabel: "Demo Scan",
+        fallbackParaIdx: paraIdx,
+      });
+      setState({ scanningPara: null }, { persist: false });
+      return {
+        ok: true,
+        demo: true,
+        ...merged,
+        message:
+          merged.addedDialogues > 0 || merged.addedEntities > 0
+            ? `🧪 สแกนย่อหน้า ¶${paraIdx + 1} เพิ่มคำเฉพาะ ${merged.addedEntities} คำ และบทพูด ${merged.addedDialogues} ประโยค (Demo Mode)`
+            : `🧪 สแกนย่อหน้า ¶${paraIdx + 1} แล้ว — ไม่พบบทพูดใหม่ที่ยังไม่ถูกติด Tag (ใส่ Gemini API Key เพื่อสแกนคำเฉพาะใหม่ด้วย AI จริง)`,
+      };
+    } catch (err) {
+      setState({ scanningPara: null }, { persist: false });
+      return { ok: false, message: `❌ สแกนย่อหน้าไม่สำเร็จ: ${err?.message || err}` };
+    }
+  }
+
+  const meta = findTranslateItemMeta(itemId);
+  try {
+    const res = await fetch("/api/translate/scan-stream", {
+      method: "POST",
+      headers: buildApiHeaders(),
+      body: JSON.stringify({
+        sourceText: data.sourceText,
+        language: meta.groupTag || "AUTO",
+        existingEntities: data.entities || [],
+        tagCategories: state.translateState?.tagCategories || [],
+        paraIndices: [paraIdx],
+        startOffset: 0,
+        model: state.gemini.model,
+      }),
+    });
+    if (!res.ok) throw new Error(await readApiError(res));
+    if (!res.body) throw new Error("เบราว์เซอร์ไม่รองรับ Streaming Response");
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let addedEntities = 0;
+    let addedDialogues = 0;
+    let usedModel = state.gemini.model;
+    let errMsg = "";
+
+    const handleFrame = (ev) => {
+      if (!ev || typeof ev !== "object") return;
+      if (ev.type === "start" && ev.model) usedModel = ev.model;
+      else if (ev.type === "batch_done") {
+        const merged = mergeScannedBatchIntoItem(itemId, ev.entities, ev.dialogues, {
+          modelLabel: usedModel,
+          fallbackParaIdx: paraIdx,
+        });
+        addedEntities += merged.addedEntities;
+        addedDialogues += merged.addedDialogues;
+      } else if (ev.type === "error") {
+        errMsg = ev.message || "สแกนไม่สำเร็จ";
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\n\n/);
+      buffer = blocks.pop() || "";
+      for (const block of blocks) {
+        const dataLines = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
+        if (!dataLines.length) continue;
+        try { handleFrame(JSON.parse(dataLines.join("\n"))); } catch {}
+      }
+    }
+    if (buffer.trim()) {
+      const dataLines = buffer.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
+      if (dataLines.length) {
+        try { handleFrame(JSON.parse(dataLines.join("\n"))); } catch {}
+      }
+    }
+
+    setState({ scanningPara: null }, { persist: false });
+    if (errMsg) {
+      return { ok: false, message: `❌ สแกนย่อหน้า ¶${paraIdx + 1} ไม่สำเร็จ: ${errMsg}` };
+    }
+    return {
+      ok: true,
+      demo: false,
+      addedEntities,
+      addedDialogues,
+      message: `✅ [${usedModel}] สแกนย่อหน้า ¶${paraIdx + 1} เสร็จ · เพิ่มคำเฉพาะ ${addedEntities} คำ และบทพูด ${addedDialogues} ประโยค`,
+    };
+  } catch (err) {
+    setState({ scanningPara: null }, { persist: false });
+    return { ok: false, message: `❌ สแกนย่อหน้า ¶${paraIdx + 1} ไม่สำเร็จ: ${err?.message || err}` };
   }
 }
 

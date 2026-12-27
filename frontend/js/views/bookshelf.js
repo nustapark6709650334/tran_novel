@@ -4,8 +4,8 @@ import {
   getModeGroups,
   openBook,
   addModeGroup,
-} from "../store.js?v=21";
-import { esc } from "../utils.js?v=21";
+} from "../store.js?v=23";
+import { esc } from "../utils.js?v=23";
 
 const COVER_GRADIENTS = [
   "linear-gradient(145deg, #1e3a5f 0%, #0f766e 100%)",

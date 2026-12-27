@@ -17,6 +17,7 @@ from .gemini_service import (
     resolve_model,
     retranslate_paragraphs_batch,
     retranslate_single_paragraph,
+    scan_chapter_stream,
     scan_entities_and_dialogues,
     split_paragraphs,
     test_gemini_key,
@@ -54,7 +55,13 @@ class ScanRequest(BaseModel):
     sourceText: str = ""
     language: str = "AUTO"
     existingEntities: list[dict[str, Any]] = Field(default_factory=list)
+    tagCategories: list[dict[str, Any]] = Field(default_factory=list)
     model: str | None = None
+
+
+class ScanStreamRequest(ScanRequest):
+    paraIndices: list[int] | None = None
+    startOffset: int = Field(default=0, ge=0)
 
 
 class TranslateRunRequest(BaseModel):
@@ -162,9 +169,52 @@ async def api_scan(
             existing_entities=payload.existingEntities,
             api_key=api_key,
             model=payload.model,
+            tag_categories=payload.tagCategories,
         )
     except GeminiError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.post("/api/translate/scan-stream")
+async def api_scan_stream(
+    request: Request,
+    payload: ScanStreamRequest,
+    x_gemini_api_key: str | None = Header(default=None),
+) -> StreamingResponse:
+    api_key = resolve_api_key(x_gemini_api_key)
+    if not api_key:
+        raise HTTPException(status_code=400, detail="ยังไม่ได้ใส่ Gemini API Key กรุณาตั้งค่าที่มุมขวาบน")
+    if not split_paragraphs(payload.sourceText):
+        raise HTTPException(status_code=400, detail="ยังไม่มีข้อความต้นฉบับสำหรับสแกน")
+
+    async def event_gen():
+        try:
+            async for ev in scan_chapter_stream(
+                source_text=payload.sourceText,
+                language=payload.language,
+                existing_entities=payload.existingEntities,
+                api_key=api_key,
+                model=payload.model,
+                para_indices=payload.paraIndices,
+                start_offset=payload.startOffset,
+                tag_categories=payload.tagCategories,
+                is_disconnected=request.is_disconnected,
+            ):
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        except GeminiError as exc:
+            err_payload = {
+                "type": "error",
+                "message": exc.message,
+                "statusCode": exc.status_code,
+                "failedOffset": payload.startOffset,
+            }
+            yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/translate/run")

@@ -8,17 +8,19 @@ A local-first web application for translating English and Japanese novels into n
 
 ## Features
 
-- **5-Stage Translation Pipeline** (Connected Dot Timeline):
-  1. **Source & Entities** — Paste source text and manage custom glossary tags (`Tag Studio`).
-  2. **Dialogue & Context** — Track speaker/listener pairs, relationships, Thai pronouns, and sentence-ending particles (`Dialogue Studio`).
-  3. **Translate** — Paragraph-aligned translation via **Gemini 2.5 Flash / Pro** with automatic continuity context and **Regex Guard**.
-  4. **Polish & Compare** — Split/single comparison layers, inline editing, Undo/Redo, and AI paragraph polishing with before/after diff.
-  5. **Summary & Export** — Chapter statistics, Smart Thai Web-Novel Formatter, and export to `.HTML`, `.MD`, or Glossary `.JSON`.
-- **Full-Width Tag & Dialogue Studios**: Custom tag categories with emoji presets, aliases, case-sensitivity, group-wide scope, multi-toggle filtering, and inline quick popovers.
-- **Nearest-Match Search (`Cmd+K` / `Ctrl+K`)**: Smart floating search supporting `tag:...` syntax without disorienting scroll jumps.
-- **60-Day Trash Bin & Conflict Resolution**: Soft-delete books, chapters, tags, categories, and dialogue pairs with merge/replace/keep-both recovery.
+- **4-Stage Translation Pipeline** (Connected Dot Timeline):
+  1. **Source** — Paste source text or import `.txt` / `.md` files.
+  2. **Tags & Dialogues** — Streaming batch AI scan (with **Cancel / Resume** + single/multi-paragraph `🔍` scan), glossary locking (`Regex Guard`), core character traits, and dialogue speaker/listener pairs.
+  3. **Translate & Polish** — Paragraph-aligned SSE streaming translation via **Gemini 2.5 Flash / Pro** with **Cancel / Resume**, split/single layer switching, quick-swap FAB, multi-paragraph `Shift+click` selection, **AI Polish Bar** (checkbox diff preview + 1-step atomic Undo/Redo), and per-paragraph re-translation.
+  4. **Read & Export** — Full-page Thai novel reader, `←` / `→` chapter navigation (with skip-unfinished notice), Smart Thai Web-Novel Formatter, and export to `.HTML`, `.MD`, or Glossary `.JSON`.
+- **Full-Width Tag, Commit Log & Dialogue Studios**:
+  - Custom tag categories with emoji presets, aliases, case-sensitivity, group-wide scope toggle, and inline quick popovers.
+  - **Git-Style Tag Commit History (`📜 ประวัติ Commit`)**: Delta-only history per book with `📍 ch_X · ¶N` reference jump and 1-click **Revert**.
+  - **Core Personality + Dialogue Hat (`+` / `−` / `~`)**: Preset defaults, relationship add-ons, and **Timeline Hub** across chapters.
+- **Nearest-Match Search (`Cmd+K` / `Ctrl+K`)**: Smart floating search supporting `tag:`, `cat:`, `speaker:`, `listener:`, and `para:` syntax without disorienting scroll jumps.
+- **IndexedDB Storage + Full Backup (`.JSON`)**: Offline-first persistence with automatic migration, merge/replace restore, and a **60-Day Trash Bin** with conflict resolution.
 - **4 Theme Presets (Light & Dark)**: `Editorial Paper`, `Antigravity Pro`, `Notion Focus`, and `Diff Workbench`.
-- **Dual Mode**: Works instantly in **Demo Mode** (browser `localStorage`, no API key required) or connects to the FastAPI backend for real **Gemini API** translation.
+- **Dual Mode**: Works instantly in **Demo Mode** (no API key required) or connects to the FastAPI backend for real **Gemini API** translation.
 
 ---
 
@@ -27,16 +29,17 @@ A local-first web application for translating English and Japanese novels into n
 ```text
 tran_novel/
 ├── backend/
-│   ├── main.py             # FastAPI server, static hosting, REST API endpoints
-│   └── gemini_service.py   # Gemini API client, chunking, context builder, Regex Guard
+│   ├── main.py             # FastAPI server, static hosting, REST & SSE streaming API
+│   └── gemini_service.py   # Gemini API client, streaming scan/translate, context builder, Regex Guard
 ├── frontend/
-│   ├── index.html          # App shell, Gemini settings dialog, trash & theme modals
+│   ├── index.html          # App shell, Gemini settings dialog, trash, backup & theme modals
 │   ├── styles/             # Theme system (light/dark + 4 presets)
 │   └── js/
-│       ├── app.js          # Shell controller, sidebar, modals, routing
-│       ├── store.js        # Reactive state store + API integration + Demo fallback
-│       ├── utils.js        # Regex matcher, escaping, export formatter helpers
-│       ├── demo_long.js    # Sample long chapter for testing
+│       ├── app.js          # Shell controller, sidebar, modals, backup/restore
+│       ├── store.js        # Reactive state store, Git-style tag commits, streaming jobs
+│       ├── storage_db.js   # IndexedDB persistence layer with localStorage fallback
+│       ├── utils.js        # Regex matcher, signed trait delta parser, export formatter
+│       ├── demo_long.js    # Sample long chapter (~8,000 words) for testing
 │       └── views/
 │           ├── bookshelf.js
 │           └── translate.js
@@ -71,9 +74,10 @@ cp .env.example .env
 
 ```bash
 uvicorn backend.main:app --reload --port 8000
+# Or use another port if 8000 is busy, e.g. --port 8888
 ```
 
-Open [http://localhost:8000](http://localhost:8000) in your browser.
+Open [http://localhost:8000](http://localhost:8000) (or your chosen port) in your browser.
 
 ---
 
@@ -84,8 +88,13 @@ Open [http://localhost:8000](http://localhost:8000) in your browser.
 | `GET` | `/api/health` | Check server status, default model, and whether `.env` has a Gemini key |
 | `POST` | `/api/translate/test-key` | Validate a Gemini API key and selected model |
 | `POST` | `/api/translate/scan` | Extract glossary entities and dialogue pairs from source text |
+| `POST` | `/api/translate/scan-stream` | Chunked SSE streaming scan with Cancel/Resume and subset paragraph support |
 | `POST` | `/api/translate/run` | Translate a chapter with glossary, dialogue rules, and Regex Guard |
+| `POST` | `/api/translate/run-stream` | Chunked SSE streaming translation with Cancel/Resume |
+| `POST` | `/api/translate/retranslate-paragraph` | Re-translate a single paragraph using current tags and dialogue rules |
+| `POST` | `/api/translate/retranslate-batch` | Re-translate multiple selected paragraphs in one call |
 | `POST` | `/api/translate/polish` | Polish a single paragraph with tone/tightness controls |
+| `POST` | `/api/translate/polish-batch` | Polish multiple selected paragraphs in one call |
 
 All `POST /api/translate/*` endpoints accept an optional `X-Gemini-Api-Key` header (falls back to `GEMINI_API_KEY` from `.env`).
 
@@ -95,7 +104,7 @@ All `POST /api/translate/*` endpoints accept an optional `X-Gemini-Api-Key` head
 
 - Your API key is never committed to Git (`.env` is gitignored).
 - Keys entered in the UI stay in your local browser `localStorage` and are only sent to your own local FastAPI backend to forward to Google's Gemini API.
-- Novel content and edits stay in your browser (`localStorage`) unless exported.
+- Novel content and edits stay in your browser (`IndexedDB` with `localStorage` fallback) unless exported.
 
 ## License
 

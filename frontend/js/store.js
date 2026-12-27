@@ -1,8 +1,49 @@
-import { buildEntityMatcher, replaceEntitiesSinglePass } from "./utils.js?v=1";
-import { buildLongDemoChapter } from "./demo_long.js?v=1";
+import { buildEntityMatcher, replaceEntitiesSinglePass, resolveTraitFormula } from "./utils.js?v=16";
+import { buildLongDemoChapter } from "./demo_long.js?v=16";
+import {
+  isIndexedDBAvailable,
+  loadStateFromDB,
+  saveDeltaToDB,
+  replaceAllInDB,
+  estimateStorageUsage,
+} from "./storage_db.js?v=16";
+
+export { estimateStorageUsage };
 
 const STORAGE_KEY = "ai_novel_translator_state_v1";
+const GEMINI_KEY_MIRROR = "ai_novel_translator_gemini_v1";
 const TRASH_RETENTION_MS = 60 * 24 * 60 * 60 * 1000; // 60 days (~2 months)
+const TRAIT_CATALOG_VERSION = 3;
+export const BACKUP_SCHEMA_VERSION = 2;
+
+export const DEFAULT_RELATION_PRESETS = [
+  { id: "rel_sister_bro", label: "น้อง → พี่ชาย", self: "", addr: "bro → พี่ชาย", particle: "", gender: "ไม่ระบุ", style: "", isCustom: false },
+  { id: "rel_bro_sis", label: "พี่ → น้อง", self: "พี่", addr: "ชื่อ", particle: "", gender: "ไม่ระบุ", style: "", isCustom: false },
+  { id: "rel_friend", label: "เพื่อน → เพื่อน", self: "", addr: "", particle: "", gender: "ไม่ระบุ", style: "", isCustom: false },
+  { id: "rel_junior_senior", label: "รุ่นน้อง → รุ่นพี่", self: "", addr: "-senpai → พี่", particle: "", gender: "ไม่ระบุ", style: "+สุภาพ", isCustom: false },
+  { id: "rel_sub_boss", label: "ลูกน้อง → เจ้านาย", self: "", addr: "ท่าน / หัวหน้า", particle: "", gender: "ไม่ระบุ", style: "+สุภาพ +ทางการ", isCustom: false },
+  { id: "rel_lover", label: "คู่รัก", self: "", addr: "เธอ / ที่รัก", particle: "", gender: "ไม่ระบุ", style: "+อ่อนโยน", isCustom: false },
+  { id: "rel_enemy", label: "ศัตรู / กดดัน", self: "", addr: "", particle: "ไม่ใส่", gender: "ไม่ระบุ", style: "+ระวังตัว -อ่อนโยน", isCustom: false },
+];
+
+export const DEFAULT_SPEECH_STYLE_PRESETS = [
+  { id: "sty_calm", label: "สุขุม", desc: "พูดใจเย็น หนักแน่น ไม่ตื่นตระหนก", isCustom: false },
+  { id: "sty_warm", label: "อบอุ่น", desc: "น้ำเสียงนุ่มนวล เอาใจใส่ ให้ความรู้สึกปลอดภัย", isCustom: false },
+  { id: "sty_dependable", label: "พึ่งพาได้", desc: "พูดมั่นคง ชัดเจน ปกป้องและนำทางอีกฝ่าย", isCustom: false },
+  { id: "sty_affectionate", label: "ขี้อ้อน", desc: "น้ำเสียงออดอ้อน น่ารัก เป็นกันเอง (มักใช้สรรพนามอ่อนหวาน เช่น หนู / เค้า และหางเสียงนุ่ม)", isCustom: false },
+  { id: "sty_gentle", label: "อ่อนโยน", desc: "ใช้คำพูดละมุนละไม ทะนุถนอมความรู้สึก", isCustom: false },
+  { id: "sty_shy", label: "ขี้อาย", desc: "พูดลังเล เกรงใจ มักเว้นจังหวะคำพูด", isCustom: false },
+  { id: "sty_softhearted", label: "ใจอ่อน", desc: "เห็นใจผู้อื่นง่าย ไม่กล้าปฏิเสธหรือตัดรอนแรงๆ", isCustom: false },
+  { id: "sty_decisive", label: "เด็ดเดี่ยว", desc: "ตัดสินใจขาด คำพูดมั่นคง ไม่อ้อมค้อม", isCustom: false },
+  { id: "sty_playful", label: "ขี้เล่น", desc: "แซวเก่ง หยอกล้อ น้ำเสียงมีชีวิตชีวา", isCustom: false },
+  { id: "sty_cheerful", label: "ร่าเริง", desc: "สดใส กระตือรือร้น มีพลังในน้ำเสียง", isCustom: false },
+  { id: "sty_polite", label: "สุภาพ", desc: "ใช้ถ้อยคำให้เกียรติ นอบน้อม มักเรียกอีกฝ่ายสุภาพ (เช่น คุณ/ท่าน) และใช้หางเสียงเหมาะสมตามเพศ", isCustom: false },
+  { id: "sty_formal", label: "ทางการ", desc: "ภาษาเป็นระเบียบ รักษาระยะห่าง มักใช้สรรพนามทางการ (เช่น ผม/ดิฉัน/ท่าน)", isCustom: false },
+  { id: "sty_cold", label: "เย็นชา", desc: "พูดสั้น คม เว้นระยะห่าง ไม่แสดงอารมณ์", isCustom: false },
+  { id: "sty_guarded", label: "ระวังตัว", desc: "ตั้งการ์ด พูดรัดกุม ไม่เปิดเผยความรู้สึกง่ายๆ", isCustom: false },
+  { id: "sty_intimidating", label: "กดดัน", desc: "วางมาดเหนือกว่า น้ำเสียงข่มขวัญหรือคุกคาม", isCustom: false },
+  { id: "sty_blunt", label: "พูดหยาบ", desc: "ใช้คำห้วน สบถ หรือสรรพนามกันเอง/แข็งกร้าว (เช่น แก/ข้า/กู-มึง ตามบริบท) ไม่ใส่หางเสียงสุภาพ", isCustom: false },
+];
 
 const DEFAULT_STATE = {
   activeView: "translate",
@@ -20,10 +61,15 @@ const DEFAULT_STATE = {
     status: "demo", // "online" | "demo"
   },
   aiBusy: false,
+  translateJob: null,
+  retranslatingPara: null,
   backendOnline: false,
-  saveStatus: "saved", // "saving" | "saved"
+  storageBackend: "localStorage", // "indexeddb" | "localStorage"
+  saveStatus: "saved", // "saving" | "saved" | "error"
+  storageWarning: "",
   translateState: {
     activeStep: 1,
+    stepByItem: {},
     pipelineMode: "manual", // "manual" | "auto"
     autoCheckLog: "",
     viewLayout: "split", // "split" | "single"
@@ -42,6 +88,10 @@ const DEFAULT_STATE = {
       { id: "skill", label: "สกิล/ไอเทม", emoji: "⚔️", color: "#b45309", rule: "แปลเป็นไทยสละสลวย ห้ามปนอังกฤษ" },
       { id: "sfx", label: "SFX / คำญี่ปุ่น", emoji: "💥", color: "#9333ea", rule: "แปลเป็นเสียงไทยหรือคำเรียกที่เข้าบริบท" },
     ],
+    traitCatalogVersion: TRAIT_CATALOG_VERSION,
+    relationTimelinesByGroup: {},
+    relationPresets: structuredClone(DEFAULT_RELATION_PRESETS),
+    speechStylePresets: structuredClone(DEFAULT_SPEECH_STYLE_PRESETS),
     byItem: {
       ch_001: {
         sourceText:
@@ -54,10 +104,33 @@ const DEFAULT_STATE = {
         history: [],
         redoStack: [],
         entities: [
-          { id: "e_1", source: "Eldora", target: "เอลโดร่า", categoryId: "place", note: "เมืองท่าทางเหนือ" },
-          { id: "e_2", source: "Arthur", target: "อาร์เธอร์", categoryId: "char", note: "พี่ชาย | แทนตัวว่า ผม/พี่" },
-          { id: "e_3", source: "Elina", target: "เอลิน่า", categoryId: "char", note: "น้องสาว | แทนตัวว่า หนู" },
-          { id: "e_4", source: "Whispering Pinewood", target: "ป่าสนกระซิบ", categoryId: "place", note: "ป่านอกประตูเหนือ" },
+          { id: "e_1", source: "Eldora", target: "เอลโดร่า", categoryId: "place", note: "เมืองหลวงท่าเรือ ขุนนางเยอะ ใช้ภาษาบรรยายสุภาพหรูหรา", scope: "group" },
+          { id: "e_2", source: "Arthur", target: "อาร์เธอร์", categoryId: "char", gender: "ชาย", defaultSelfPronoun: "ผม", defaultParticle: "ไม่ใส่", defaultStyle: "+สุขุม +อบอุ่น +พึ่งพาได้ -พูดหยาบ", preferences: "+สุภาพ +อ่อนโยน -กดดัน", note: "พี่ชายเอลิน่า ดูแลน้องอย่างใจเย็น", scope: "group", milestones: [] },
+          {
+            id: "e_3",
+            source: "Elina",
+            target: "เอลิน่า",
+            categoryId: "char",
+            gender: "หญิง",
+            defaultSelfPronoun: "หนู",
+            defaultParticle: "คะ / ค่ะ",
+            defaultStyle: "+ขี้อาย +ใจอ่อน +อ่อนโยน -พูดหยาบ",
+            preferences: "+อบอุ่น +พึ่งพาได้ -กดดัน",
+            note: "น้องสาวอาร์เธอร์ ร่าเริงและไว้ใจพี่ชาย",
+            scope: "group",
+            milestones: [
+              {
+                id: "ms_demo_elina_1",
+                fromItemId: "ch_long",
+                direction: "growth",
+                domain: "both",
+                traitDelta: "+เด็ดเดี่ยว -ขี้อาย",
+                skillDelta: "+อ่านแผนที่นำทางเอง",
+                trigger: "เดินทางไกลผ่านป่าสนกระซิบจนถึงผาชมดาวด้วยตัวเอง",
+              },
+            ],
+          },
+          { id: "e_4", source: "Whispering Pinewood", target: "ป่าสนกระซิบ", categoryId: "place", note: "ป่านอกประตูเหนือ บรรยากาศลึกลับเงียบสงัด", scope: "group" },
           { id: "e_5", source: "Wooden Staff", target: "คทาไม้เก่า", categoryId: "skill", note: "อาวุธเริ่มต้น" },
           { id: "e_6", source: "Brass Compass", target: "เข็มทิศทองเหลือง", categoryId: "skill", note: "ของดูต่างหน้าปู่" },
         ],
@@ -67,7 +140,9 @@ const DEFAULT_STATE = {
             quote: "Hey bro, are you sure the map leads past the Whispering Pinewood?",
             speaker: "Elina",
             listener: "Arthur",
+            gender: "หญิง",
             relation: "น้อง → พี่ชาย",
+            speechStyle: "+ขี้อ้อน +อ่อนโยน -ทางการ",
             selfPronoun: "หนู",
             addressTerm: "bro → พี่ชาย",
             particle: "คะ / ค่ะ",
@@ -77,7 +152,9 @@ const DEFAULT_STATE = {
             quote: "Only one way to find out. Stay close, and we'll be back before sundown.",
             speaker: "Arthur",
             listener: "Elina",
+            gender: "ชาย",
             relation: "พี่ → น้อง",
+            speechStyle: "+อบอุ่น +พึ่งพาได้",
             selfPronoun: "พี่",
             addressTerm: "เรา",
             particle: "ไม่ใส่",
@@ -95,8 +172,8 @@ const DEFAULT_STATE = {
         history: [],
         redoStack: [],
         entities: [
-          { id: "ej_1", source: "ミナ", target: "มินะ", categoryId: "char", note: "รุ่นน้อง | แทนตัวว่า หนู" },
-          { id: "ej_2", source: "アキラ先輩", target: "พี่อากิระ", categoryId: "char", note: "รุ่นพี่ | -senpai → พี่" },
+          { id: "ej_1", source: "ミナ", target: "มินะ", categoryId: "char", gender: "หญิง", defaultSelfPronoun: "หนู", defaultParticle: "คะ / ค่ะ", defaultStyle: "+ขี้อาย +สุภาพ -พูดหยาบ", preferences: "+อบอุ่น +อ่อนโยน -เย็นชา", note: "รุ่นน้องที่แอบปลื้มอากิระ", scope: "group", milestones: [] },
+          { id: "ej_2", source: "アキラ先輩", target: "พี่อากิระ", categoryId: "char", gender: "ชาย", defaultSelfPronoun: "พี่", defaultParticle: "ไม่ใส่", defaultStyle: "+สุขุม +อบอุ่น +พึ่งพาได้", preferences: "+สุภาพ +ร่าเริง -กดดัน", note: "รุ่นพี่ -senpai → พี่", scope: "group", milestones: [] },
           { id: "ej_3", source: "ドキドキ", target: "ตึกตัก", categoryId: "sfx", note: "เสียงหัวใจเต้นรัว" },
           { id: "ej_4", source: "ギュッと", target: "แน่น", categoryId: "sfx", note: "กิริยาบีบ/กุมมือแน่น" },
         ],
@@ -106,7 +183,9 @@ const DEFAULT_STATE = {
             quote: "アキラ先輩、今日こそ言いたいことがあるんです……",
             speaker: "ミナ",
             listener: "アキラ",
+            gender: "หญิง",
             relation: "รุ่นน้อง → รุ่นพี่",
+            speechStyle: "+สุภาพ +ขี้อ้อน -พูดหยาบ",
             selfPronoun: "หนู",
             addressTerm: "先輩 → พี่อากิระ",
             particle: "คะ / ค่ะ",
@@ -226,67 +305,282 @@ function ensureLongDemoData(mergedModes, validTrash, byItem) {
   }
 }
 
+function findItemObject(s, itemId) {
+  if (!itemId) return null;
+  for (const group of s?.modes?.translate?.groups || []) {
+    const item = (group.items || []).find((i) => i.id === itemId);
+    if (item) return { group, item };
+  }
+  return null;
+}
+
+function resolveStepForItem(s, itemId) {
+  if (!itemId) return 1;
+  const saved = Number(s?.translateState?.stepByItem?.[itemId]);
+  if (Number.isInteger(saved) && saved >= 1 && saved <= 5) return saved;
+  const found = findItemObject(s, itemId);
+  if (found?.item?.status === "done") return 5;
+  const data = s?.translateState?.byItem?.[itemId];
+  if ((data?.finalText || data?.aiRawText || "").trim()) return 4;
+  if ((data?.sourceText || "").trim()) return 2;
+  return 1;
+}
+
+function layerPatchForStep(step) {
+  if (step === 2) return { leftLayer: "source", rightLayer: "tagged", singleLayer: "tagged", prevSingleLayer: "source" };
+  if (step === 3) return { leftLayer: "tagged", rightLayer: "ai_raw", singleLayer: "ai_raw", prevSingleLayer: "tagged" };
+  if (step === 4) return { leftLayer: "tagged", rightLayer: "final", singleLayer: "final", prevSingleLayer: "tagged" };
+  return {};
+}
+
+function readGeminiMirror() {
+  try {
+    const raw = localStorage.getItem(GEMINI_KEY_MIRROR);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === "object" ? obj : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeGeminiMirror(gemini) {
+  try {
+    localStorage.setItem(
+      GEMINI_KEY_MIRROR,
+      JSON.stringify({
+        apiKey: gemini?.apiKey || "",
+        model: gemini?.model || "gemini-2.5-flash",
+      })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function stripSyntheticDemoMarkers(text) {
+  if (!text) return "";
+  return String(text)
+    .replace(/^\[(?:แปลจำลอง|แปลใหม่)\s+¶\d+\s*·\s*Demo Mode\]\s*/gm, "")
+    .replace(/\s*\[🧪\s*ปรับจูนจำลอง:[^\]]*\]/g, "");
+}
+
+function hydrateStateFromRaw(parsed, { preserveGemini = null, preserveBackend = false, storageBackend = "localStorage" } = {}) {
+  const base = structuredClone(DEFAULT_STATE);
+  if (!parsed || typeof parsed !== "object") {
+    base.translateState.byItem.ch_long = buildLongDemoChapter();
+    base.translateState.activeStep = resolveStepForItem(base, base.modes.translate.activeItemId);
+    base.storageBackend = storageBackend;
+    if (preserveGemini) base.gemini = { ...base.gemini, ...preserveGemini };
+    if (preserveBackend) base.backendOnline = state?.backendOnline || false;
+    return base;
+  }
+
+  const validTrash = purgeExpiredList(parsed.trash);
+  const mergedModes = {
+    translate: { ...base.modes.translate, ...(parsed.modes?.translate || {}) },
+  };
+  const rawTranslateByItem = {
+    ...base.translateState.byItem,
+    ...(parsed.translateState?.byItem || {}),
+  };
+  ensureLongDemoData(mergedModes, validTrash, rawTranslateByItem);
+  const validTranslateIds = collectReferencedIds(mergedModes, validTrash);
+  const mergedTranslateByItem = pruneOrphanDict(rawTranslateByItem, validTranslateIds);
+  for (const entry of Object.values(mergedTranslateByItem)) {
+    if (!entry || typeof entry !== "object") continue;
+    if (typeof entry.aiRawText === "string") {
+      entry.aiRawText = stripSyntheticDemoMarkers(entry.aiRawText);
+    }
+    if (typeof entry.finalText === "string") {
+      entry.finalText = stripSyntheticDemoMarkers(entry.finalText);
+    }
+  }
+  const mergedStepByItem = pruneOrphanDict(parsed.translateState?.stepByItem || {}, validTranslateIds);
+
+  const mirror = readGeminiMirror();
+  const baseGemini = preserveGemini
+    ? { ...base.gemini, ...preserveGemini }
+    : {
+        ...base.gemini,
+        ...(mirror || {}),
+        ...(parsed.gemini || {}),
+        apiKey: parsed.gemini?.apiKey || mirror?.apiKey || "",
+        serverConfigured: false,
+        status: "demo",
+      };
+
+  const prevTraitVersion = Number(parsed.translateState?.traitCatalogVersion || 1);
+  const savedStyles = Array.isArray(parsed.translateState?.speechStylePresets)
+    ? parsed.translateState.speechStylePresets
+    : [];
+  const savedRelations = Array.isArray(parsed.translateState?.relationPresets)
+    ? parsed.translateState.relationPresets
+    : [];
+
+  let hydratedStyles;
+  let hydratedRelations;
+  if (prevTraitVersion < TRAIT_CATALOG_VERSION) {
+    const customStyles = savedStyles.filter((p) => p && p.isCustom);
+    hydratedStyles = [...customStyles, ...structuredClone(DEFAULT_SPEECH_STYLE_PRESETS)];
+    const defaultRelMap = new Map(DEFAULT_RELATION_PRESETS.map((p) => [p.id, p]));
+    const customRels = savedRelations.filter((p) => p && p.isCustom);
+    hydratedRelations = [
+      ...customRels,
+      ...savedRelations.filter((p) => p && !p.isCustom && !defaultRelMap.has(p.id)),
+      ...structuredClone(DEFAULT_RELATION_PRESETS),
+    ];
+  } else {
+    hydratedStyles = savedStyles.length ? savedStyles : structuredClone(DEFAULT_SPEECH_STYLE_PRESETS);
+    hydratedRelations = savedRelations.length ? savedRelations : structuredClone(DEFAULT_RELATION_PRESETS);
+  }
+
+  const hydrated = {
+    ...base,
+    ...parsed,
+    activeView: "translate",
+    trash: validTrash,
+    gemini: baseGemini,
+    aiBusy: false,
+    translateJob: null,
+    retranslatingPara: null,
+    backendOnline: preserveBackend ? Boolean(state?.backendOnline) : false,
+    storageBackend,
+    translateState: {
+      ...base.translateState,
+      ...(parsed.translateState || {}),
+      traitCatalogVersion: TRAIT_CATALOG_VERSION,
+      relationTimelinesByGroup:
+        parsed.translateState?.relationTimelinesByGroup &&
+        typeof parsed.translateState.relationTimelinesByGroup === "object"
+          ? parsed.translateState.relationTimelinesByGroup
+          : {},
+      stepByItem: mergedStepByItem,
+      tagCategories:
+        Array.isArray(parsed.translateState?.tagCategories) && parsed.translateState.tagCategories.length
+          ? parsed.translateState.tagCategories
+          : base.translateState.tagCategories,
+      relationPresets: hydratedRelations,
+      speechStylePresets: hydratedStyles,
+      byItem: mergedTranslateByItem,
+    },
+    modes: mergedModes,
+    saveStatus: "saved",
+    storageWarning: "",
+  };
+  const initialItemId = mergedModes.translate.activeItemId;
+  if (initialItemId && !mergedStepByItem[initialItemId]) {
+    hydrated.translateState.activeStep = resolveStepForItem(hydrated, initialItemId);
+  }
+  return hydrated;
+}
+
 function loadInitialState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      const fresh = structuredClone(DEFAULT_STATE);
-      fresh.translateState.byItem.ch_long = buildLongDemoChapter();
-      return fresh;
-    }
-    const parsed = JSON.parse(raw);
-    const base = structuredClone(DEFAULT_STATE);
-    const validTrash = purgeExpiredList(parsed.trash);
-    const mergedModes = {
-      translate: { ...base.modes.translate, ...(parsed.modes?.translate || {}) },
-    };
-    const rawTranslateByItem = {
-      ...base.translateState.byItem,
-      ...(parsed.translateState?.byItem || {}),
-    };
-    ensureLongDemoData(mergedModes, validTrash, rawTranslateByItem);
-    const validTranslateIds = collectReferencedIds(mergedModes, validTrash);
-    const mergedTranslateByItem = pruneOrphanDict(rawTranslateByItem, validTranslateIds);
-    const mergedGemini = {
-      ...base.gemini,
-      ...(parsed.gemini || {}),
-      serverConfigured: false,
-      status: "demo",
-    };
-
-    return {
-      ...base,
-      ...parsed,
-      activeView: "translate",
-      trash: validTrash,
-      gemini: mergedGemini,
-      aiBusy: false,
-      translateState: {
-        ...base.translateState,
-        ...(parsed.translateState || {}),
-        tagCategories:
-          Array.isArray(parsed.translateState?.tagCategories) && parsed.translateState.tagCategories.length
-            ? parsed.translateState.tagCategories
-            : base.translateState.tagCategories,
-        byItem: mergedTranslateByItem,
-      },
-      modes: mergedModes,
-      saveStatus: "saved",
-    };
+    if (!raw) return hydrateStateFromRaw(null, { storageBackend: "localStorage" });
+    return hydrateStateFromRaw(JSON.parse(raw), { storageBackend: "localStorage" });
   } catch {
-    const fresh = structuredClone(DEFAULT_STATE);
-    fresh.translateState.byItem.ch_long = buildLongDemoChapter();
-    return fresh;
+    return hydrateStateFromRaw(null, { storageBackend: "localStorage" });
   }
+}
+
+function extractPersistParts(s) {
+  const byItem = s.translateState?.byItem || {};
+  const trashList = Array.isArray(s.trash) ? s.trash : [];
+  const metaSnapshot = {
+    ...s,
+    translateState: {
+      ...s.translateState,
+      byItem: {},
+    },
+    trash: [],
+  };
+  delete metaSnapshot.saveStatus;
+  delete metaSnapshot.storageWarning;
+  delete metaSnapshot.backendOnline;
+  delete metaSnapshot.aiBusy;
+  delete metaSnapshot.translateJob;
+  delete metaSnapshot.retranslatingPara;
+  delete metaSnapshot.sidebarSearch;
+  delete metaSnapshot.storageBackend;
+  return { metaSnapshot, byItem, trashList };
 }
 
 let state = loadInitialState();
 const listeners = new Set();
 let saveTimer = null;
+const dirtyChapterIds = new Set();
+const deletedChapterIds = new Set();
+let trashDirty = false;
+
+function trackPersistenceDiff(prevState, nextState) {
+  const prevByItem = prevState?.translateState?.byItem || {};
+  const nextByItem = nextState?.translateState?.byItem || {};
+  if (prevByItem !== nextByItem) {
+    for (const key of Object.keys(nextByItem)) {
+      if (prevByItem[key] !== nextByItem[key]) {
+        dirtyChapterIds.add(key);
+        deletedChapterIds.delete(key);
+      }
+    }
+    for (const key of Object.keys(prevByItem)) {
+      if (!(key in nextByItem)) {
+        deletedChapterIds.add(key);
+        dirtyChapterIds.delete(key);
+      }
+    }
+  }
+  if (prevState?.trash !== nextState?.trash) {
+    trashDirty = true;
+  }
+}
+
+export async function initStore() {
+  if (!isIndexedDBAvailable()) {
+    state = { ...state, storageBackend: "localStorage" };
+    notify({ reason: "boot" });
+    return { backend: "localStorage" };
+  }
+  try {
+    const dbData = await loadStateFromDB();
+    if (dbData) {
+      const migrated = hydrateStateFromRaw(dbData, {
+        preserveBackend: true,
+        storageBackend: "indexeddb",
+      });
+      // Re-compute online status if mirrored API key was loaded
+      const hasKey = Boolean(migrated.gemini.serverConfigured || (migrated.gemini.apiKey || "").trim());
+      migrated.gemini.status = migrated.backendOnline && hasKey ? "online" : "demo";
+      state = migrated;
+      // Ensure v3 preset migration persists back cleanly
+      const parts = extractPersistParts(state);
+      await replaceAllInDB(parts);
+    } else {
+      // Zero-data-loss auto-migration from localStorage / DEFAULT_STATE -> IndexedDB
+      const parts = extractPersistParts(state);
+      await replaceAllInDB(parts);
+      state = { ...state, storageBackend: "indexeddb" };
+    }
+    dirtyChapterIds.clear();
+    deletedChapterIds.clear();
+    trashDirty = false;
+    notify({ reason: "boot" });
+    return { backend: "indexeddb" };
+  } catch {
+    state = { ...state, storageBackend: "localStorage" };
+    notify({ reason: "boot" });
+    return { backend: "localStorage" };
+  }
+}
 
 function notify(meta = { reason: "state" }) {
   for (const fn of listeners) {
-    fn(state, meta);
+    try {
+      fn(state, meta);
+    } catch (err) {
+      console.error("State subscriber error:", err);
+    }
   }
 }
 
@@ -299,7 +593,8 @@ export function subscribe(fn) {
   return () => listeners.delete(fn);
 }
 
-export function setState(patch, { persist = true, reason = "state" } = {}) {
+export function setState(patch, { persist = true, reason = "state", notifyListeners = true } = {}) {
+  const prevState = state;
   const nextGemini = patch.gemini ? { ...state.gemini, ...patch.gemini } : state.gemini;
   if (patch.gemini) {
     const hasKey = Boolean(nextGemini.serverConfigured || (nextGemini.apiKey || "").trim());
@@ -313,26 +608,343 @@ export function setState(patch, { persist = true, reason = "state" } = {}) {
   state = { ...state, ...patch, gemini: nextGemini };
 
   if (persist) {
+    trackPersistenceDiff(prevState, state);
+    if (patch.gemini) writeGeminiMirror(nextGemini);
     state = { ...state, saveStatus: "saving" };
-    notify({ reason });
+    if (notifyListeners) notify({ reason });
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
+    saveTimer = setTimeout(async () => {
       try {
-        const toStore = { ...state };
-        delete toStore.saveStatus;
-        delete toStore.backendOnline;
-        delete toStore.aiBusy;
-        delete toStore.sidebarSearch;
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(toStore));
+        const { metaSnapshot, byItem, trashList } = extractPersistParts(state);
+        writeGeminiMirror(state.gemini);
+        if (state.storageBackend === "indexeddb") {
+          const dirtyMap = {};
+          for (const id of dirtyChapterIds) {
+            if (id in byItem) dirtyMap[id] = byItem[id];
+          }
+          const delList = [...deletedChapterIds];
+          const wasTrashDirty = trashDirty;
+          dirtyChapterIds.clear();
+          deletedChapterIds.clear();
+          trashDirty = false;
+          await saveDeltaToDB({
+            metaSnapshot,
+            dirtyChapters: dirtyMap,
+            deletedChapterIds: delList,
+            trashList,
+            trashDirty: wasTrashDirty,
+          });
+        } else {
+          const full = {
+            ...metaSnapshot,
+            translateState: { ...metaSnapshot.translateState, byItem },
+            trash: trashList,
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(full));
+        }
+        state = { ...state, saveStatus: "saved", storageWarning: "" };
       } catch {
-        // ignore storage errors
+        state = {
+          ...state,
+          saveStatus: "error",
+          storageWarning: "⚠️ บันทึกข้อมูลไม่สำเร็จ — แนะนำให้สำรองไฟล์ .JSON ในหน้าตั้งค่า ⚙️",
+        };
       }
-      state = { ...state, saveStatus: "saved" };
       notify({ reason: "autosave" });
     }, 350);
-  } else {
+  } else if (notifyListeners) {
     notify({ reason });
   }
+}
+
+export function getVaultStats(s = state) {
+  const groups = s.modes?.translate?.groups || [];
+  let chapters = 0;
+  for (const g of groups) chapters += (g.items || []).length;
+  const relTlObj = s.translateState?.relationTimelinesByGroup || {};
+  let relationMilestones = 0;
+  for (const list of Object.values(relTlObj)) {
+    if (Array.isArray(list)) relationMilestones += list.length;
+  }
+  return {
+    groups: groups.length,
+    chapters,
+    traits: (s.translateState?.speechStylePresets || []).length,
+    relations: (s.translateState?.relationPresets || []).length,
+    relationMilestones,
+    trash: (s.trash || []).length,
+    storageBackend: s.storageBackend || "localStorage",
+  };
+}
+
+export function exportFullVaultBackup({ includeHistory = false } = {}) {
+  const byItemOut = {};
+  for (const [id, data] of Object.entries(state.translateState?.byItem || {})) {
+    const cloned = structuredClone(data);
+    if (!includeHistory) {
+      cloned.history = [];
+      cloned.redoStack = [];
+    }
+    byItemOut[id] = cloned;
+  }
+  const stats = getVaultStats(state);
+  return {
+    app: "AI Novel Translator",
+    schemaVersion: BACKUP_SCHEMA_VERSION,
+    exportedAt: new Date().toISOString(),
+    options: { includeHistory: Boolean(includeHistory) },
+    stats: {
+      groups: stats.groups,
+      chapters: stats.chapters,
+      traits: stats.traits,
+      relations: stats.relations,
+      relationMilestones: stats.relationMilestones,
+      trash: stats.trash,
+    },
+    data: {
+      themePreset: state.themePreset,
+      uiLanguage: state.uiLanguage,
+      modes: structuredClone(state.modes),
+      translateState: {
+        pipelineMode: state.translateState?.pipelineMode || "manual",
+        compactTags: Boolean(state.translateState?.compactTags),
+        viewLayout: state.translateState?.viewLayout || "split",
+        stepByItem: structuredClone(state.translateState?.stepByItem || {}),
+        tagCategories: structuredClone(state.translateState?.tagCategories || []),
+        traitCatalogVersion: TRAIT_CATALOG_VERSION,
+        relationPresets: structuredClone(state.translateState?.relationPresets || []),
+        speechStylePresets: structuredClone(state.translateState?.speechStylePresets || []),
+        relationTimelinesByGroup: structuredClone(state.translateState?.relationTimelinesByGroup || {}),
+        byItem: byItemOut,
+      },
+      trash: structuredClone(state.trash || []),
+    },
+  };
+}
+
+export function validateBackupPayload(parsed) {
+  if (!parsed || typeof parsed !== "object") {
+    return { ok: false, error: "ไฟล์ไม่ใช่ JSON Object ที่ถูกต้อง" };
+  }
+  if (parsed.app !== "AI Novel Translator") {
+    return { ok: false, error: "ไฟล์นี้ไม่ใช่ไฟล์สำรองของ AI Novel Translator" };
+  }
+  if (!parsed.data || typeof parsed.data !== "object") {
+    return { ok: false, error: "ไม่พบส่วนข้อมูล data ในไฟล์สำรอง" };
+  }
+  const groups = parsed.data.modes?.translate?.groups;
+  if (!Array.isArray(groups)) {
+    return { ok: false, error: "ไม่พบข้อมูลชั้นหนังสือ (groups) ในไฟล์สำรอง" };
+  }
+  const ts = parsed.data.translateState || {};
+  let chapters = 0;
+  for (const g of groups) chapters += Array.isArray(g?.items) ? g.items.length : 0;
+  let relationMilestones = 0;
+  for (const list of Object.values(ts.relationTimelinesByGroup || {})) {
+    if (Array.isArray(list)) relationMilestones += list.length;
+  }
+  return {
+    ok: true,
+    summary: {
+      schemaVersion: Number(parsed.schemaVersion || 1),
+      exportedAt: parsed.exportedAt || "",
+      includeHistory: Boolean(parsed.options?.includeHistory),
+      groups: groups.length,
+      chapters,
+      traits: Array.isArray(ts.speechStylePresets) ? ts.speechStylePresets.length : 0,
+      relations: Array.isArray(ts.relationPresets) ? ts.relationPresets.length : 0,
+      relationMilestones,
+      trash: Array.isArray(parsed.data.trash) ? parsed.data.trash.length : 0,
+    },
+  };
+}
+
+async function persistFullStateNow(nextState) {
+  const { metaSnapshot, byItem, trashList } = extractPersistParts(nextState);
+  writeGeminiMirror(nextState.gemini);
+  if (nextState.storageBackend === "indexeddb") {
+    await replaceAllInDB({ metaSnapshot, byItem, trashList });
+  } else {
+    const full = {
+      ...metaSnapshot,
+      translateState: { ...metaSnapshot.translateState, byItem },
+      trash: trashList,
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(full));
+  }
+  dirtyChapterIds.clear();
+  deletedChapterIds.clear();
+  trashDirty = false;
+}
+
+export async function importFullVaultBackup(parsed, { mode = "merge" } = {}) {
+  const validation = validateBackupPayload(parsed);
+  if (!validation.ok) return validation;
+
+  const preservedGemini = structuredClone(state.gemini);
+  const preservedBackend = Boolean(state.backendOnline);
+  const currentStorageBackend = state.storageBackend || "localStorage";
+  const inData = parsed.data;
+
+  if (mode === "replace") {
+    const nextState = hydrateStateFromRaw(inData, {
+      preserveGemini: preservedGemini,
+      preserveBackend: true,
+      storageBackend: currentStorageBackend,
+    });
+    nextState.backendOnline = preservedBackend;
+    await persistFullStateNow(nextState);
+    state = nextState;
+    notify({ reason: "import" });
+    return {
+      ok: true,
+      mode: "replace",
+      stats: {
+        addedGroups: validation.summary.groups,
+        addedChapters: validation.summary.chapters,
+        copiedChapters: 0,
+        addedTraits: validation.summary.traits,
+        addedRelations: validation.summary.relations,
+      },
+    };
+  }
+
+  // Merge mode (non-destructive)
+  const nextGroups = structuredClone(state.modes?.translate?.groups || []);
+  const nextByItem = { ...(state.translateState?.byItem || {}) };
+  const nextStepByItem = { ...(state.translateState?.stepByItem || {}) };
+  const nextCatList = structuredClone(state.translateState?.tagCategories || []);
+  const nextStyles = structuredClone(state.translateState?.speechStylePresets || []);
+  const nextRels = structuredClone(state.translateState?.relationPresets || []);
+  const nextRelTl = structuredClone(state.translateState?.relationTimelinesByGroup || {});
+  const nextTrash = structuredClone(state.trash || []);
+
+  const catIds = new Set(nextCatList.map((c) => c.id));
+  for (const c of inData.translateState?.tagCategories || []) {
+    if (c?.id && !catIds.has(c.id)) {
+      catIds.add(c.id);
+      nextCatList.push(structuredClone(c));
+    }
+  }
+
+  let addedTraits = 0;
+  const styleKeys = new Set(nextStyles.map((p) => String(p.label || "").trim().toLowerCase()));
+  for (const p of inData.translateState?.speechStylePresets || []) {
+    const k = String(p?.label || "").trim().toLowerCase();
+    if (!k || styleKeys.has(k)) continue;
+    styleKeys.add(k);
+    nextStyles.unshift(structuredClone(p));
+    addedTraits += 1;
+  }
+
+  let addedRelations = 0;
+  const relKeys = new Set(nextRels.map((p) => String(p.label || "").trim().toLowerCase()));
+  for (const p of inData.translateState?.relationPresets || []) {
+    const k = String(p?.label || "").trim().toLowerCase();
+    if (!k || relKeys.has(k)) continue;
+    relKeys.add(k);
+    nextRels.unshift(structuredClone(p));
+    addedRelations += 1;
+  }
+
+  const inByItem = inData.translateState?.byItem || {};
+  const inSteps = inData.translateState?.stepByItem || {};
+  let addedGroups = 0;
+  let addedChapters = 0;
+  let copiedChapters = 0;
+  const suffix = Date.now().toString(36).slice(-4);
+
+  for (const inGroup of inData.modes?.translate?.groups || []) {
+    if (!inGroup?.id) continue;
+    let targetGroup = nextGroups.find((g) => g.id === inGroup.id);
+    if (!targetGroup) {
+      targetGroup = { ...structuredClone(inGroup), items: [] };
+      nextGroups.push(targetGroup);
+      addedGroups += 1;
+    }
+    const existingIds = new Set((targetGroup.items || []).map((i) => i.id));
+    for (const item of inGroup.items || []) {
+      if (!item?.id) continue;
+      const inDataItem = inByItem[item.id];
+      if (!existingIds.has(item.id) && !(item.id in nextByItem)) {
+        targetGroup.items.push(structuredClone(item));
+        existingIds.add(item.id);
+        if (inDataItem) nextByItem[item.id] = structuredClone(inDataItem);
+        if (inSteps[item.id]) nextStepByItem[item.id] = inSteps[item.id];
+        addedChapters += 1;
+      } else if (inDataItem) {
+        const curJson = JSON.stringify(nextByItem[item.id] || {});
+        const inJson = JSON.stringify(inDataItem);
+        if (curJson !== inJson) {
+          const copyId = `${item.id}_bak_${suffix}_${copiedChapters + 1}`;
+          targetGroup.items.push({
+            ...structuredClone(item),
+            id: copyId,
+            title: `${item.title || item.code || item.id} (นำเข้า)`,
+          });
+          nextByItem[copyId] = structuredClone(inDataItem);
+          if (inSteps[item.id]) nextStepByItem[copyId] = inSteps[item.id];
+          copiedChapters += 1;
+        }
+      }
+    }
+  }
+
+  for (const [gId, list] of Object.entries(inData.translateState?.relationTimelinesByGroup || {})) {
+    if (!Array.isArray(list)) continue;
+    const curList = nextRelTl[gId] || [];
+    const seen = new Set(curList.map((m) => m.id));
+    for (const m of list) {
+      if (m?.id && !seen.has(m.id)) {
+        seen.add(m.id);
+        curList.push(structuredClone(m));
+      }
+    }
+    nextRelTl[gId] = curList;
+  }
+
+  const trashIds = new Set(nextTrash.map((t) => t.trashId));
+  for (const t of purgeExpiredList(inData.trash || [])) {
+    if (t?.trashId && !trashIds.has(t.trashId)) {
+      trashIds.add(t.trashId);
+      nextTrash.push(structuredClone(t));
+    }
+  }
+
+  const mergedState = {
+    ...state,
+    gemini: preservedGemini,
+    backendOnline: preservedBackend,
+    storageBackend: currentStorageBackend,
+    saveStatus: "saved",
+    storageWarning: "",
+    trash: nextTrash,
+    modes: {
+      ...state.modes,
+      translate: {
+        ...state.modes.translate,
+        groups: nextGroups,
+      },
+    },
+    translateState: {
+      ...state.translateState,
+      tagCategories: nextCatList,
+      speechStylePresets: nextStyles,
+      relationPresets: nextRels,
+      relationTimelinesByGroup: nextRelTl,
+      stepByItem: nextStepByItem,
+      byItem: nextByItem,
+    },
+  };
+
+  await persistFullStateNow(mergedState);
+  state = mergedState;
+  notify({ reason: "import" });
+  return {
+    ok: true,
+    mode: "merge",
+    stats: { addedGroups, addedChapters, copiedChapters, addedTraits, addedRelations },
+  };
 }
 
 export function getModeConfig(s = state) {
@@ -363,22 +975,28 @@ export function isGeminiReady(s = state) {
 
 export function setActiveGroupItem(groupId, itemId) {
   const { data } = getModeConfig(state);
+  const nextModes = {
+    ...state.modes,
+    translate: { ...data, activeGroupId: groupId, activeItemId: itemId },
+  };
+  const nextStep = resolveStepForItem({ ...state, modes: nextModes }, itemId);
   const patch = {
     showBookshelf: false,
-    modes: {
-      ...state.modes,
-      translate: { ...data, activeGroupId: groupId, activeItemId: itemId },
+    modes: nextModes,
+    translateState: {
+      ...state.translateState,
+      activeStep: nextStep,
+      ...layerPatchForStep(nextStep),
+      ...(data.activeItemId !== itemId
+        ? {
+            activeParaIdx: 0,
+            autoCheckLog: "",
+            showTagStudio: false,
+            showDialogueStudio: false,
+          }
+        : {}),
     },
   };
-  if (data.activeItemId !== itemId) {
-    patch.translateState = {
-      ...state.translateState,
-      activeParaIdx: 0,
-      autoCheckLog: "",
-      showTagStudio: false,
-      showDialogueStudio: false,
-    };
-  }
   setState(patch);
 }
 
@@ -389,15 +1007,19 @@ export function openBook(groupId) {
   const keepCurrentItem =
     groupId === data.activeGroupId && (target.items || []).some((i) => i.id === data.activeItemId);
   const targetItemId = keepCurrentItem ? data.activeItemId : target.items?.[0]?.id || "";
+  const nextModes = {
+    ...state.modes,
+    translate: { ...data, activeGroupId: groupId, activeItemId: targetItemId },
+  };
+  const nextStep = resolveStepForItem({ ...state, modes: nextModes }, targetItemId);
   setState({
     showBookshelf: false,
     sidebarSearch: "",
-    modes: {
-      ...state.modes,
-      translate: { ...data, activeGroupId: groupId, activeItemId: targetItemId },
-    },
+    modes: nextModes,
     translateState: {
       ...state.translateState,
+      activeStep: nextStep,
+      ...layerPatchForStep(nextStep),
       ...(keepCurrentItem ? {} : { activeParaIdx: 0, autoCheckLog: "" }),
       showTagStudio: false,
       showDialogueStudio: false,
@@ -468,6 +1090,41 @@ export function addModeItem(groupId) {
   });
 
   if (!createdId) return;
+  const targetGroup = groups.find((g) => g.id === targetGroupId);
+  const seedMap = new Map();
+  let seedIdx = 0;
+  for (const it of targetGroup?.items || []) {
+    if (it.id === createdId) continue;
+    const entry = state.translateState?.byItem?.[it.id];
+    for (const ent of entry?.entities || []) {
+      if (ent.scope !== "group") continue;
+      const key = String(ent.source || "").trim().toLowerCase();
+      if (!key) continue;
+      const existing = seedMap.get(key);
+      const entMsLen = Array.isArray(ent.milestones) ? ent.milestones.length : 0;
+      const existingMsLen = Array.isArray(existing?.milestones) ? existing.milestones.length : 0;
+      if (existing && entMsLen <= existingMsLen) continue;
+      seedIdx += 1;
+      seedMap.set(key, {
+        ...structuredClone(ent),
+        id: existing ? existing.id : `ent_${Date.now().toString(36)}_${seedIdx}_${Math.random().toString(36).slice(2, 5)}`,
+      });
+    }
+  }
+  const seededEntities = [...seedMap.values()];
+  const nextByItem = { ...state.translateState.byItem };
+  if (seededEntities.length > 0) {
+    nextByItem[createdId] = {
+      sourceText: "",
+      aiRawText: "",
+      finalText: "",
+      regexReport: "",
+      history: [],
+      redoStack: [],
+      entities: seededEntities,
+      dialogues: [],
+    };
+  }
   setState({
     modes: {
       ...state.modes,
@@ -480,10 +1137,13 @@ export function addModeItem(groupId) {
     },
     translateState: {
       ...state.translateState,
+      activeStep: 1,
+      stepByItem: { ...(state.translateState.stepByItem || {}), [createdId]: 1 },
       activeParaIdx: 0,
       autoCheckLog: "",
       showTagStudio: false,
       showDialogueStudio: false,
+      byItem: nextByItem,
     },
   });
 }
@@ -536,6 +1196,15 @@ function updateItemStatusMeta(itemId, status, meta) {
       translate: { ...data, groups },
     },
   });
+}
+
+export function toggleChapterDoneStatus(itemId) {
+  const found = findItemObject(state, itemId);
+  if (!found?.item) return null;
+  const nextStatus = found.item.status === "done" ? "draft" : "done";
+  const nextMeta = nextStatus === "done" ? "เสร็จ" : "ร่าง";
+  updateItemStatusMeta(itemId, nextStatus, nextMeta);
+  return nextStatus;
 }
 
 export function trashModeGroup(groupId) {
@@ -686,6 +1355,8 @@ export function checkTrashRestoreConflict(trashId) {
     const identical =
       existing.target === entry.payload.target &&
       existing.categoryId === entry.payload.categoryId &&
+      (existing.gender || "ไม่ระบุ") === (entry.payload.gender || "ไม่ระบุ") &&
+      (existing.defaultStyle || "") === (entry.payload.defaultStyle || "") &&
       (existing.aliases || "") === (entry.payload.aliases || "") &&
       (existing.note || "") === (entry.payload.note || "") &&
       Boolean(existing.caseSensitive) === Boolean(entry.payload.caseSensitive);
@@ -715,6 +1386,9 @@ export function checkTrashRestoreConflict(trashId) {
     const identical =
       existing.speaker === entry.payload.speaker &&
       existing.listener === entry.payload.listener &&
+      (existing.gender || "ไม่ระบุ") === (entry.payload.gender || "ไม่ระบุ") &&
+      (existing.relation || "") === (entry.payload.relation || "") &&
+      (existing.speechStyle || "") === (entry.payload.speechStyle || "") &&
       existing.selfPronoun === entry.payload.selfPronoun &&
       existing.addressTerm === entry.payload.addressTerm &&
       existing.particle === entry.payload.particle;
@@ -904,6 +1578,7 @@ export function deleteFromTrashPermanently(trashId) {
     translateState: {
       ...state.translateState,
       byItem: pruneOrphanDict(state.translateState.byItem, validTranslateIds),
+      stepByItem: pruneOrphanDict(state.translateState.stepByItem, validTranslateIds),
     },
   });
 }
@@ -915,6 +1590,7 @@ export function emptyTrash() {
     translateState: {
       ...state.translateState,
       byItem: pruneOrphanDict(state.translateState.byItem, validTranslateIds),
+      stepByItem: pruneOrphanDict(state.translateState.stepByItem, validTranslateIds),
     },
   });
 }
@@ -962,12 +1638,19 @@ export function getTranslateItemData(s = state, itemId) {
 }
 
 export function updateTranslateUI(patch) {
-  setState({
-    translateState: {
-      ...state.translateState,
-      ...patch,
-    },
-  });
+  const nextTs = {
+    ...state.translateState,
+    ...patch,
+  };
+  if ("activeStep" in patch) {
+    const clamped = Math.min(5, Math.max(1, Number(patch.activeStep) || 1));
+    nextTs.activeStep = clamped;
+    const activeItemId = state.modes?.translate?.activeItemId;
+    if (activeItemId) {
+      nextTs.stepByItem = { ...(state.translateState.stepByItem || {}), [activeItemId]: clamped };
+    }
+  }
+  setState({ translateState: nextTs });
 }
 
 export function setSingleLayer(nextLayer, paraIdx) {
@@ -1023,7 +1706,16 @@ function patchTranslateItem(itemId, updater) {
 
 export function setTranslateStep(step) {
   const clamped = Math.min(5, Math.max(1, Number(step) || 1));
-  setState({ translateState: { ...state.translateState, activeStep: clamped } });
+  const activeItemId = state.modes?.translate?.activeItemId;
+  setState({
+    translateState: {
+      ...state.translateState,
+      activeStep: clamped,
+      ...(activeItemId
+        ? { stepByItem: { ...(state.translateState.stepByItem || {}), [activeItemId]: clamped } }
+        : {}),
+    },
+  });
 }
 
 export function setTranslatePipelineMode(mode) {
@@ -1048,7 +1740,7 @@ export function applyFinalParagraph(itemId, paraIdx, newParaText) {
     if (prevFull === nextFull) return d;
     return {
       ...d,
-      history: [...(d.history || []).slice(-19), prevFull],
+      history: [...(d.history || []).slice(-9), prevFull],
       redoStack: [],
       finalText: nextFull,
     };
@@ -1064,7 +1756,7 @@ export function undoFinalText(itemId) {
       ...d,
       finalText: prev,
       history: hist.slice(0, -1),
-      redoStack: [...(d.redoStack || []).slice(-19), d.finalText || ""],
+      redoStack: [...(d.redoStack || []).slice(-9), d.finalText || ""],
     };
   });
 }
@@ -1078,7 +1770,7 @@ export function redoFinalText(itemId) {
       ...d,
       finalText: next,
       redoStack: redo.slice(0, -1),
-      history: [...(d.history || []).slice(-19), d.finalText || ""],
+      history: [...(d.history || []).slice(-9), d.finalText || ""],
     };
   });
 }
@@ -1170,6 +1862,26 @@ export function upsertEntityTag(itemId, entity) {
   const scope = entity.scope === "group" ? "group" : "chapter";
   const categoryId = entity.categoryId || state.translateState.tagCategories[0]?.id || "char";
   const note = (entity.note || "").trim();
+  const gender = categoryId === "char" ? (entity.gender || "ไม่ระบุ").trim() : "";
+  const defaultStyle = categoryId === "char" ? (entity.defaultStyle || "").trim() : "";
+  const hasDefSelf = Object.prototype.hasOwnProperty.call(entity, "defaultSelfPronoun");
+  const defaultSelfVal = categoryId === "char" && hasDefSelf ? (entity.defaultSelfPronoun || "").trim() : undefined;
+  const hasDefPart = Object.prototype.hasOwnProperty.call(entity, "defaultParticle");
+  const defaultPartVal = categoryId === "char" && hasDefPart ? (entity.defaultParticle || "").trim() : undefined;
+  const hasPrefs = Object.prototype.hasOwnProperty.call(entity, "preferences");
+  const preferencesVal = categoryId === "char" && hasPrefs ? (entity.preferences || "").trim() : undefined;
+  const hasMilestones = Array.isArray(entity.milestones);
+  const currentItemEnt = (getTranslateItemData(state, itemId).entities || []).find((e) =>
+    entity.id ? e.id === entity.id : e.source.toLowerCase() === source.toLowerCase()
+  );
+  const fallbackMilestones =
+    categoryId === "char"
+      ? hasMilestones
+        ? structuredClone(entity.milestones)
+        : Array.isArray(currentItemEnt?.milestones)
+          ? structuredClone(currentItemEnt.milestones)
+          : []
+      : [];
 
   const applyToList = (list, useId) => {
     const copy = [...(list || [])];
@@ -1177,7 +1889,35 @@ export function upsertEntityTag(itemId, entity) {
       ? copy.findIndex((e) => e.id === useId)
       : copy.findIndex((e) => e.source.toLowerCase() === source.toLowerCase());
     if (idx >= 0) {
-      copy[idx] = { ...copy[idx], source, target, categoryId, note, aliases, caseSensitive, scope };
+      const prev = copy[idx];
+      const nextMilestones =
+        categoryId === "char"
+          ? hasMilestones
+            ? structuredClone(entity.milestones)
+            : Array.isArray(prev.milestones) && prev.milestones.length > 0
+              ? prev.milestones
+              : structuredClone(fallbackMilestones)
+          : [];
+      copy[idx] = {
+        ...prev,
+        source,
+        target,
+        categoryId,
+        note,
+        gender,
+        defaultStyle,
+        ...(categoryId === "char"
+          ? {
+              defaultSelfPronoun: defaultSelfVal !== undefined ? defaultSelfVal : prev.defaultSelfPronoun || "",
+              defaultParticle: defaultPartVal !== undefined ? defaultPartVal : prev.defaultParticle || "",
+              preferences: preferencesVal !== undefined ? preferencesVal : prev.preferences || "",
+              milestones: nextMilestones,
+            }
+          : { defaultSelfPronoun: "", defaultParticle: "", preferences: "", milestones: [] }),
+        aliases,
+        caseSensitive,
+        scope,
+      };
     } else {
       copy.push({
         id: `ent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
@@ -1185,6 +1925,16 @@ export function upsertEntityTag(itemId, entity) {
         target,
         categoryId,
         note,
+        gender,
+        defaultStyle,
+        ...(categoryId === "char"
+          ? {
+              defaultSelfPronoun: defaultSelfVal || "",
+              defaultParticle: defaultPartVal || "",
+              preferences: preferencesVal || "",
+              milestones: structuredClone(fallbackMilestones),
+            }
+          : {}),
         aliases,
         caseSensitive,
         scope,
@@ -1233,11 +1983,36 @@ export function importEntitiesToItem(itemId, importedList) {
       const target = String(raw?.target || "").trim();
       if (!source || !target) continue;
       const idx = list.findIndex((e) => e.source.toLowerCase() === source.toLowerCase());
+      const catId = validCatIds.has(raw.categoryId) ? raw.categoryId : fallbackCat;
+      const cleanMilestones =
+        catId === "char" && Array.isArray(raw?.milestones)
+          ? raw.milestones
+              .filter((m) => m && typeof m === "object")
+              .map((m) => ({
+                id: String(m.id || `ms_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`),
+                fromItemId: String(m.fromItemId || itemId).trim(),
+                direction: ["growth", "regression", "shift"].includes(m.direction) ? m.direction : "growth",
+                domain: ["trait", "skill", "both"].includes(m.domain) ? m.domain : "trait",
+                traitDelta: String(m.traitDelta || "").trim(),
+                skillDelta: String(m.skillDelta || "").trim(),
+                trigger: String(m.trigger || "").trim(),
+              }))
+          : [];
       const entry = {
         id: idx >= 0 ? list[idx].id : `ent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
         source,
         target,
-        categoryId: validCatIds.has(raw.categoryId) ? raw.categoryId : fallbackCat,
+        categoryId: catId,
+        gender: catId === "char" ? String(raw?.gender || "ไม่ระบุ").trim() : "",
+        defaultStyle: catId === "char" ? String(raw?.defaultStyle || "").trim() : "",
+        ...(catId === "char"
+          ? {
+              defaultSelfPronoun: String(raw?.defaultSelfPronoun || "").trim(),
+              defaultParticle: String(raw?.defaultParticle || "").trim(),
+              preferences: String(raw?.preferences || "").trim(),
+              milestones: cleanMilestones.length ? cleanMilestones : idx >= 0 ? list[idx].milestones || [] : [],
+            }
+          : {}),
         note: String(raw?.note || "").trim(),
         aliases: String(raw?.aliases || "").trim(),
         caseSensitive: Boolean(raw?.caseSensitive),
@@ -1327,21 +2102,439 @@ export function globalRenameEntity(sourceWord, newTarget) {
   return updatedCount;
 }
 
+function findGroupForItem(s = state, itemId) {
+  const groups = s.modes?.translate?.groups || [];
+  if (itemId) {
+    for (const g of groups) {
+      if ((g.items || []).some((it) => it.id === itemId)) return g;
+    }
+  }
+  return getActiveGroup(s);
+}
+
+export function getGroupOrderedItems(s = state, itemId) {
+  const group = findGroupForItem(s, itemId);
+  const items = group?.items || [];
+  const targetId = itemId || getActiveItem(s)?.id || "";
+  const currentIndex = items.findIndex((it) => it.id === targetId);
+  return { groupId: group?.id || "", items, currentIndex };
+}
+
+export function resolveCharacterAtChapter(s = state, itemId, entity) {
+  if (!entity) {
+    return {
+      positive: [],
+      negative: [],
+      removed: [],
+      formattedStyle: "",
+      positiveSkills: [],
+      negativeSkills: [],
+      activeMilestones: [],
+      allMilestones: [],
+    };
+  }
+  const { items, currentIndex } = getGroupOrderedItems(s, itemId);
+  const itemMetaMap = new Map();
+  items.forEach((it, idx) => itemMetaMap.set(it.id, { idx, code: it.code || it.id, title: it.title || "" }));
+
+  const rawMilestones = Array.isArray(entity.milestones) ? entity.milestones : [];
+  const annotated = rawMilestones
+    .map((m) => {
+      const meta = itemMetaMap.get(m.fromItemId);
+      const msIndex = meta ? meta.idx : -1;
+      const isActive = currentIndex >= 0 && msIndex >= 0 && msIndex <= currentIndex;
+      return {
+        ...m,
+        msIndex,
+        chapterCode: meta?.code || m.fromItemId || "?",
+        chapterTitle: meta?.title || "",
+        isActive,
+      };
+    })
+    .sort((a, b) => {
+      if (a.msIndex === -1 && b.msIndex === -1) return 0;
+      if (a.msIndex === -1) return 1;
+      if (b.msIndex === -1) return -1;
+      return a.msIndex - b.msIndex;
+    });
+
+  const activeMilestones = annotated.filter((m) => m.isActive);
+  const traitResolved = resolveTraitFormula(
+    entity.defaultStyle || "",
+    activeMilestones.map((m) => m.traitDelta || "")
+  );
+  const skillResolved = resolveTraitFormula(
+    "",
+    activeMilestones.map((m) => m.skillDelta || "")
+  );
+
+  return {
+    positive: traitResolved.positive,
+    negative: traitResolved.negative,
+    removed: traitResolved.removed,
+    formattedStyle: traitResolved.formatted,
+    positiveSkills: skillResolved.positive,
+    negativeSkills: skillResolved.negative,
+    activeMilestones,
+    allMilestones: annotated,
+  };
+}
+
+function syncCharacterMilestonesInGroup(itemId, sourceKey, nextMilestones) {
+  const { items } = getGroupOrderedItems(state, itemId);
+  const targetIds = items.length > 0 ? items.map((i) => i.id) : [itemId];
+  const nextByItem = { ...state.translateState.byItem };
+  let changed = false;
+  for (const id of targetIds) {
+    const entry = nextByItem[id];
+    if (!entry?.entities) continue;
+    let entryChanged = false;
+    const nextEntities = entry.entities.map((e) => {
+      if (e.categoryId !== "char") return e;
+      if (String(e.source || "").trim().toLowerCase() !== sourceKey) return e;
+      entryChanged = true;
+      return { ...e, milestones: structuredClone(nextMilestones) };
+    });
+    if (entryChanged) {
+      nextByItem[id] = { ...entry, entities: nextEntities };
+      changed = true;
+    }
+  }
+  if (changed) {
+    setState({ translateState: { ...state.translateState, byItem: nextByItem } });
+  }
+}
+
+export function upsertEntityMilestone(itemId, entityId, milestone) {
+  const cur = getTranslateItemData(state, itemId);
+  const ent = (cur.entities || []).find((e) => e.id === entityId);
+  if (!ent) return null;
+  const fromItemId = (milestone.fromItemId || itemId || "").trim();
+  if (!fromItemId) return null;
+  const entry = {
+    id: milestone.id || `ms_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    fromItemId,
+    direction: ["growth", "regression", "shift"].includes(milestone.direction) ? milestone.direction : "growth",
+    domain: ["trait", "skill", "both"].includes(milestone.domain) ? milestone.domain : "trait",
+    traitDelta: String(milestone.traitDelta || "").trim(),
+    skillDelta: String(milestone.skillDelta || "").trim(),
+    trigger: String(milestone.trigger || "").trim(),
+  };
+  const existing = Array.isArray(ent.milestones) ? [...ent.milestones] : [];
+  const idx = existing.findIndex((m) => m.id === entry.id);
+  if (idx >= 0) existing[idx] = entry;
+  else existing.push(entry);
+  const sourceKey = String(ent.source || "").trim().toLowerCase();
+  syncCharacterMilestonesInGroup(itemId, sourceKey, existing);
+  return entry;
+}
+
+export function deleteEntityMilestone(itemId, entityId, milestoneId) {
+  const cur = getTranslateItemData(state, itemId);
+  const ent = (cur.entities || []).find((e) => e.id === entityId);
+  if (!ent) return;
+  const nextMilestones = (Array.isArray(ent.milestones) ? ent.milestones : []).filter((m) => m.id !== milestoneId);
+  const sourceKey = String(ent.source || "").trim().toLowerCase();
+  syncCharacterMilestonesInGroup(itemId, sourceKey, nextMilestones);
+}
+
+export function getRelationMilestonesForPair(s = state, itemId, speaker, listener) {
+  const sp = String(speaker || "").trim().toLowerCase();
+  const li = String(listener || "").trim().toLowerCase();
+  if (!sp || !li) return [];
+  const { groupId, items, currentIndex } = getGroupOrderedItems(s, itemId);
+  if (!groupId) return [];
+  const list = s.translateState?.relationTimelinesByGroup?.[groupId] || [];
+  const itemMetaMap = new Map();
+  items.forEach((it, idx) => itemMetaMap.set(it.id, { idx, code: it.code || it.id, title: it.title || "" }));
+
+  return list
+    .filter((m) => (m.speaker || "").trim().toLowerCase() === sp && (m.listener || "").trim().toLowerCase() === li)
+    .map((m) => {
+      const meta = itemMetaMap.get(m.fromItemId);
+      const msIndex = meta ? meta.idx : -1;
+      const isActive = currentIndex >= 0 && msIndex >= 0 && msIndex <= currentIndex;
+      return {
+        ...m,
+        msIndex,
+        chapterCode: meta?.code || m.fromItemId || "?",
+        chapterTitle: meta?.title || "",
+        isActive,
+      };
+    })
+    .sort((a, b) => {
+      if (a.msIndex === -1 && b.msIndex === -1) return 0;
+      if (a.msIndex === -1) return 1;
+      if (b.msIndex === -1) return -1;
+      return a.msIndex - b.msIndex;
+    });
+}
+
+export function upsertRelationMilestone(itemId, milestone) {
+  const { groupId } = getGroupOrderedItems(state, itemId);
+  if (!groupId) return null;
+  const speaker = String(milestone.speaker || "").trim();
+  const listener = String(milestone.listener || "").trim();
+  const fromItemId = String(milestone.fromItemId || itemId || "").trim();
+  if (!speaker || !listener || !fromItemId) return null;
+  const entry = {
+    id: milestone.id || `rms_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    speaker,
+    listener,
+    gender: String(milestone.gender || "ไม่ระบุ").trim() || "ไม่ระบุ",
+    fromItemId,
+    direction: ["growth", "regression", "shift"].includes(milestone.direction) ? milestone.direction : "shift",
+    relation: String(milestone.relation || "").trim(),
+    selfPronoun: String(milestone.selfPronoun || "").trim(),
+    addressTerm: String(milestone.addressTerm || "").trim(),
+    particle: String(milestone.particle || "ไม่ใส่").trim() || "ไม่ใส่",
+    speechStyle: String(milestone.speechStyle || "").trim(),
+    trigger: String(milestone.trigger || "").trim(),
+  };
+  const allByGroup = { ...(state.translateState?.relationTimelinesByGroup || {}) };
+  const list = [...(allByGroup[groupId] || [])];
+  const idx = list.findIndex((m) => m.id === entry.id);
+  if (idx >= 0) list[idx] = entry;
+  else list.push(entry);
+  allByGroup[groupId] = list;
+  setState({
+    translateState: {
+      ...state.translateState,
+      relationTimelinesByGroup: allByGroup,
+    },
+  });
+  return entry;
+}
+
+export function deleteRelationMilestone(itemId, milestoneId) {
+  const { groupId } = getGroupOrderedItems(state, itemId);
+  if (!groupId) return;
+  const allByGroup = { ...(state.translateState?.relationTimelinesByGroup || {}) };
+  allByGroup[groupId] = (allByGroup[groupId] || []).filter((m) => m.id !== milestoneId);
+  setState({
+    translateState: {
+      ...state.translateState,
+      relationTimelinesByGroup: allByGroup,
+    },
+  });
+}
+
+export function findBookDialogueProfile(s = state, speaker, listener, itemId = null) {
+  const sp = String(speaker || "").trim().toLowerCase();
+  const li = String(listener || "").trim().toLowerCase();
+  if (!sp || !li) return null;
+  const targetItemId = itemId || getActiveItem(s)?.id || "";
+  const relTimeline = getRelationMilestonesForPair(s, targetItemId, speaker, listener);
+  const activeRel = relTimeline.filter((m) => m.isActive);
+  if (activeRel.length > 0) {
+    const latest = activeRel[activeRel.length - 1];
+    return {
+      gender: latest.gender || "ไม่ระบุ",
+      relation: latest.relation || "",
+      selfPronoun: latest.selfPronoun || "",
+      addressTerm: latest.addressTerm || "",
+      particle: latest.particle || "ไม่ใส่",
+      speechStyle: latest.speechStyle || "",
+      fromMilestone: true,
+      chapterCode: latest.chapterCode,
+    };
+  }
+  const group = findGroupForItem(s, targetItemId);
+  const itemIds = (group?.items || []).map((i) => i.id);
+  for (const id of itemIds) {
+    const entry = s.translateState?.byItem?.[id];
+    for (const d of entry?.dialogues || []) {
+      if ((d.speaker || "").trim().toLowerCase() === sp && (d.listener || "").trim().toLowerCase() === li) {
+        return {
+          gender: d.gender || "ไม่ระบุ",
+          relation: d.relation || "",
+          selfPronoun: d.selfPronoun || "",
+          addressTerm: d.addressTerm || "",
+          particle: d.particle || "ไม่ใส่",
+          speechStyle: d.speechStyle || "",
+        };
+      }
+    }
+  }
+  return null;
+}
+
+export function getBookDialogueSuggestions(s = state) {
+  return {
+    relations: s.translateState?.relationPresets || DEFAULT_RELATION_PRESETS,
+    speechStyles: s.translateState?.speechStylePresets || DEFAULT_SPEECH_STYLE_PRESETS,
+  };
+}
+
+export function upsertRelationPreset({ id, label, self = "", addr = "", particle = "ไม่ใส่", gender = "ไม่ระบุ", style = "" }, { silent = false } = {}) {
+  const cleanLabel = String(label || "").trim();
+  if (!cleanLabel) return null;
+  const list = [...(state.translateState?.relationPresets || DEFAULT_RELATION_PRESETS)];
+  const idx = id
+    ? list.findIndex((p) => p.id === id)
+    : list.findIndex((p) => (p.label || "").trim().toLowerCase() === cleanLabel.toLowerCase());
+
+  const entry = {
+    id: idx >= 0 ? list[idx].id : `rel_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    label: cleanLabel,
+    self: String(self || "").trim(),
+    addr: String(addr || "").trim(),
+    particle: String(particle || "ไม่ใส่").trim() || "ไม่ใส่",
+    gender: String(gender || "ไม่ระบุ").trim() || "ไม่ระบุ",
+    style: String(style || "").trim(),
+    isCustom: idx >= 0 ? Boolean(list[idx].isCustom) : true,
+  };
+  if (idx >= 0) list[idx] = entry;
+  else list.unshift(entry);
+  setState(
+    {
+      translateState: {
+        ...state.translateState,
+        relationPresets: list,
+      },
+    },
+    { notifyListeners: !silent }
+  );
+  return entry;
+}
+
+export function deleteRelationPreset(presetId, { silent = false } = {}) {
+  const list = (state.translateState?.relationPresets || DEFAULT_RELATION_PRESETS).filter((p) => p.id !== presetId);
+  setState(
+    {
+      translateState: {
+        ...state.translateState,
+        relationPresets: list,
+      },
+    },
+    { notifyListeners: !silent }
+  );
+}
+
+export function upsertSpeechStylePreset({ id, label, desc = "" }, { silent = false } = {}) {
+  const cleanLabel = String(label || "").trim();
+  if (!cleanLabel) return null;
+  const list = [...(state.translateState?.speechStylePresets || DEFAULT_SPEECH_STYLE_PRESETS)];
+  const idx = id
+    ? list.findIndex((p) => p.id === id)
+    : list.findIndex((p) => (p.label || "").trim().toLowerCase() === cleanLabel.toLowerCase());
+
+  const entry = {
+    id: idx >= 0 ? list[idx].id : `sty_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    label: cleanLabel,
+    desc: String(desc || "").trim(),
+    isCustom: idx >= 0 ? Boolean(list[idx].isCustom) : true,
+  };
+  if (idx >= 0) list[idx] = entry;
+  else list.unshift(entry);
+  setState(
+    {
+      translateState: {
+        ...state.translateState,
+        speechStylePresets: list,
+      },
+    },
+    { notifyListeners: !silent }
+  );
+  return entry;
+}
+
+export function deleteSpeechStylePreset(presetId, { silent = false } = {}) {
+  const list = (state.translateState?.speechStylePresets || DEFAULT_SPEECH_STYLE_PRESETS).filter((p) => p.id !== presetId);
+  setState(
+    {
+      translateState: {
+        ...state.translateState,
+        speechStylePresets: list,
+      },
+    },
+    { notifyListeners: !silent }
+  );
+}
+
+export function resetDefaultDialoguePresets() {
+  const curRel = state.translateState?.relationPresets || [];
+  const curSty = state.translateState?.speechStylePresets || [];
+  const relIds = new Set(curRel.map((p) => p.id));
+  const styIds = new Set(curSty.map((p) => p.id));
+  const nextRel = [...curRel, ...DEFAULT_RELATION_PRESETS.filter((p) => !relIds.has(p.id)).map((p) => structuredClone(p))];
+  const nextSty = [...curSty, ...DEFAULT_SPEECH_STYLE_PRESETS.filter((p) => !styIds.has(p.id)).map((p) => structuredClone(p))];
+  setState({
+    translateState: {
+      ...state.translateState,
+      relationPresets: nextRel,
+      speechStylePresets: nextSty,
+    },
+  });
+}
+
+export function getBookCharacterTags(s = state, itemId) {
+  const seen = new Set();
+  const out = [];
+  const pushFrom = (id) => {
+    const entry = s.translateState?.byItem?.[id];
+    for (const e of entry?.entities || []) {
+      if (e.categoryId !== "char") continue;
+      const key = String(e.source || "").trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(e);
+    }
+  };
+  if (itemId) pushFrom(itemId);
+  const group = getActiveGroup(s);
+  for (const it of group?.items || []) {
+    if (it.id !== itemId) pushFrom(it.id);
+  }
+  return out;
+}
+
+export function findCharacterEntity(s = state, itemId, name) {
+  const key = String(name || "").trim().toLowerCase();
+  if (!key) return null;
+  const chars = getBookCharacterTags(s, itemId);
+  return (
+    chars.find((e) => {
+      if ((e.source || "").trim().toLowerCase() === key) return true;
+      if ((e.target || "").trim().toLowerCase() === key) return true;
+      const aliases = String(e.aliases || "")
+        .split(",")
+        .map((a) => a.trim().toLowerCase())
+        .filter(Boolean);
+      return aliases.includes(key);
+    }) || null
+  );
+}
+
 export function addDialogueCard(itemId, initial = {}) {
+  const speaker = (initial.speaker || "Arthur").trim();
+  const listener = (initial.listener || "Elina").trim();
+  const saved = findBookDialogueProfile(state, speaker, listener, itemId);
+  const charEnt = findCharacterEntity(state, itemId, speaker);
+  const resolvedGender =
+    initial.gender && initial.gender !== "ไม่ระบุ"
+      ? initial.gender
+      : charEnt?.gender && charEnt.gender !== "ไม่ระบุ"
+        ? charEnt.gender
+        : saved?.gender || "ไม่ระบุ";
+  const newId = `dlg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
   patchTranslateItem(itemId, (data) => {
     const list = data.dialogues || [];
     list.push({
-      id: `dlg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      id: newId,
       quote: (initial.quote || "พิมพ์ประโยคบทพูดที่นี่...").trim(),
-      speaker: (initial.speaker || "Arthur").trim(),
-      listener: (initial.listener || "Elina").trim(),
-      relation: initial.relation || "เพื่อน → เพื่อน",
-      selfPronoun: (initial.selfPronoun || "ผม").trim(),
-      addressTerm: (initial.addressTerm || "เธอ").trim(),
-      particle: (initial.particle || "ไม่ใส่").trim(),
+      speaker,
+      listener,
+      gender: resolvedGender.trim(),
+      relation: (initial.relation || saved?.relation || "เพื่อน → เพื่อน").trim(),
+      speechStyle: (initial.speechStyle ?? saved?.speechStyle ?? "").trim(),
+      selfPronoun: (initial.selfPronoun ?? saved?.selfPronoun ?? "").trim(),
+      addressTerm: (initial.addressTerm ?? saved?.addressTerm ?? "").trim(),
+      particle: (initial.particle ?? saved?.particle ?? "").trim(),
     });
     return { ...data, dialogues: list };
   });
+  return newId;
 }
 
 export function updateDialogueCard(itemId, cardId, patch) {
@@ -1404,15 +2597,12 @@ export function runMockTranslate(itemId) {
   const srcParas = splitParagraphs(data.sourceText);
   if (srcParas.length === 0) return "";
   const matcher = buildEntityMatcher(data.entities);
-  const translatedParas = srcParas.map((p, idx) => {
-    const out = replaceEntitiesSinglePass(p, matcher);
-    return `[แปลจำลอง ¶${idx + 1} · Demo Mode] ${out}`;
-  });
+  const translatedParas = srcParas.map((p) => replaceEntitiesSinglePass(p, matcher));
 
   const aiRawText = translatedParas.join("\n\n");
   const prevFinal = data.finalText || "";
   const nextHistory =
-    prevFinal && prevFinal !== aiRawText ? [...(data.history || []).slice(-19), prevFinal] : data.history || [];
+    prevFinal && prevFinal !== aiRawText ? [...(data.history || []).slice(-9), prevFinal] : data.history || [];
   const report = `🧪 แปลจำลองเสร็จ ${srcParas.length} ย่อหน้า (Demo Mode) · ใส่ Gemini API Key เพื่อแปลจริงด้วย AI · Regex Guard ล็อกชื่อเฉพาะ ${(data.entities || []).length} คำ`;
 
   patchTranslateItem(itemId, (d) => ({
@@ -1482,6 +2672,16 @@ export async function runAutoScan(itemId) {
         source: e.source,
         target: e.target,
         categoryId: e.categoryId || "char",
+        gender: e.categoryId === "char" ? e.gender || "ไม่ระบุ" : "",
+        defaultStyle: e.categoryId === "char" ? e.defaultStyle || "" : "",
+        ...(e.categoryId === "char"
+          ? {
+              defaultSelfPronoun: e.defaultSelfPronoun || "",
+              defaultParticle: e.defaultParticle || "",
+              preferences: e.preferences || "",
+              milestones: [],
+            }
+          : {}),
         note: e.note || "",
         aliases: "",
         caseSensitive: false,
@@ -1496,10 +2696,12 @@ export async function runAutoScan(itemId) {
         quote: d.quote,
         speaker: d.speaker || "?",
         listener: d.listener || "?",
+        gender: d.gender || "ไม่ระบุ",
         relation: d.relation || "เท่าเทียม / เพื่อน",
-        selfPronoun: d.selfPronoun || "ฉัน",
-        addressTerm: d.addressTerm || "นาย / เธอ",
-        particle: d.particle || "ไม่ใส่",
+        speechStyle: d.speechStyle || "",
+        selfPronoun: (d.selfPronoun || "").trim(),
+        addressTerm: (d.addressTerm || "").trim(),
+        particle: (d.particle || "").trim(),
       }));
 
     const log = `✅ [${result.model}] ${result.summary || `เพิ่มคำเฉพาะ ${newEntities.length} คำ และบทพูด ${newDialogues.length} ประโยค`}`;
@@ -1510,6 +2712,8 @@ export async function runAutoScan(itemId) {
     }));
     setState({
       aiBusy: false,
+      translateJob: null,
+      retranslatingPara: null,
       translateState: {
         ...state.translateState,
         autoCheckLog: log,
@@ -1523,52 +2727,557 @@ export async function runAutoScan(itemId) {
   }
 }
 
-export async function runTranslate(itemId) {
+let activeTranslateAbort = null;
+
+function abortableSleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function buildResolvedEntities(s, itemId, entities) {
+  return (entities || []).map((ent) => {
+    if (ent.categoryId !== "char") return ent;
+    const res = resolveCharacterAtChapter(s, itemId, ent);
+    const resolvedSkills = [
+      ...res.positiveSkills.map((sk) => `+${sk}`),
+      ...res.negativeSkills.map((sk) => `-${sk}`),
+    ].join(" ");
+    return {
+      ...ent,
+      resolvedStyle: res.formattedStyle,
+      resolvedSkills,
+    };
+  });
+}
+
+function getTraitCatalogPayload(s) {
+  return (s.translateState?.speechStylePresets || DEFAULT_SPEECH_STYLE_PRESETS).map((p) => ({
+    label: p.label,
+    desc: p.desc || "",
+  }));
+}
+
+function patchTranslatedParagraph(itemId, paraIdx, newParaText) {
+  patchTranslateItem(itemId, (d) => {
+    const srcCount = splitParagraphs(d.sourceText).length;
+    const baseFinal = splitParagraphs(d.finalText || d.aiRawText || "");
+    const baseRaw = splitParagraphs(d.aiRawText || d.finalText || "");
+    const targetLen = Math.max(baseFinal.length, baseRaw.length, paraIdx + 1, srcCount);
+    while (baseFinal.length < targetLen) baseFinal.push("(ยังไม่แปล)");
+    while (baseRaw.length < targetLen) baseRaw.push("(ยังไม่แปล)");
+    const prevFull = splitParagraphs(d.finalText || d.aiRawText || "").join("\n\n");
+    const cleaned = String(newParaText || "").trim();
+    baseFinal[paraIdx] = cleaned || "—";
+    baseRaw[paraIdx] = cleaned || "—";
+    const nextFinal = baseFinal.join("\n\n");
+    const nextRaw = baseRaw.join("\n\n");
+    return {
+      ...d,
+      history: prevFull && prevFull !== nextFinal ? [...(d.history || []).slice(-9), prevFull] : d.history || [],
+      redoStack: [],
+      aiRawText: nextRaw,
+      finalText: nextFinal,
+    };
+  });
+}
+
+export function cancelTranslateStream() {
+  if (activeTranslateAbort) {
+    activeTranslateAbort.abort();
+    activeTranslateAbort = null;
+  }
+  const job = state.translateJob;
+  if (job && job.status === "running") {
+    setState(
+      {
+        aiBusy: false,
+        translateJob: {
+          ...job,
+          status: "cancelled",
+          failedStartIndex: job.completedParas || 0,
+        },
+      },
+      { persist: false }
+    );
+  }
+}
+
+export function clearTranslateJob() {
+  if (state.translateJob?.status === "running") return;
+  setState({ translateJob: null }, { persist: false });
+}
+
+export async function runTranslate(itemId, { resume = false } = {}) {
+  if (state.aiBusy) return { ok: false, message: "⏳ กำลังประมวลผลอยู่ กรุณารอสักครู่หรือกดยกเลิกก่อน" };
   const data = getTranslateItemData(state, itemId);
-  if (!splitParagraphs(data.sourceText).length) {
+  const srcParas = splitParagraphs(data.sourceText);
+  if (!srcParas.length) {
     return { ok: false, message: "⚠️ กรุณาวางข้อความต้นฉบับก่อนกดแปลครับ" };
   }
 
-  if (!isGeminiReady(state)) {
-    const report = runMockTranslate(itemId);
-    return { ok: true, demo: true, message: report };
+  const totalParas = srcParas.length;
+  const batchSize = 10;
+  const totalBatches = Math.ceil(totalParas / batchSize);
+  const prevJob = state.translateJob;
+  const canResume =
+    resume &&
+    prevJob &&
+    prevJob.itemId === itemId &&
+    prevJob.failedStartIndex > 0 &&
+    prevJob.failedStartIndex < totalParas;
+  const startIndex = canResume ? prevJob.failedStartIndex : 0;
+
+  // Save pre-translation text ONCE on a fresh run so Undo works cleanly
+  const prevFinal = data.finalText || "";
+  if (startIndex === 0 && prevFinal.trim()) {
+    patchTranslateItem(itemId, (d) => ({
+      ...d,
+      history: [...(d.history || []).slice(-9), prevFinal],
+      redoStack: [],
+    }));
   }
 
+  const existingParas = startIndex > 0 ? splitParagraphs(data.aiRawText || data.finalText || "") : [];
+  const workingParas = startIndex > 0 ? existingParas.slice(0, startIndex) : [];
+  while (workingParas.length < startIndex) workingParas.push("(ยังไม่แปล)");
+
+  const abortCtrl = new AbortController();
+  activeTranslateAbort = abortCtrl;
+  const isDemo = !isGeminiReady(state);
+  const activeModel = isDemo ? "Demo Mode" : state.gemini.model;
+
+  setState(
+    {
+      aiBusy: true,
+      translateJob: {
+        itemId,
+        status: "running",
+        demo: isDemo,
+        model: activeModel,
+        totalParas,
+        completedParas: workingParas.length,
+        currentBatch: Math.floor(startIndex / batchSize) + 1,
+        totalBatches,
+        fromPara: startIndex,
+        toPara: Math.min(startIndex + batchSize, totalParas) - 1,
+        failedStartIndex: startIndex,
+        errorMessage: "",
+      },
+    },
+    { persist: false }
+  );
+
+  if (isDemo) {
+    try {
+      const matcher = buildEntityMatcher(data.entities);
+      for (let start = startIndex; start < totalParas; start += batchSize) {
+        const end = Math.min(start + batchSize, totalParas);
+        const batchNum = Math.floor(start / batchSize) + 1;
+        setState(
+          {
+            translateJob: {
+              ...state.translateJob,
+              status: "running",
+              currentBatch: batchNum,
+              fromPara: start,
+              toPara: end - 1,
+              completedParas: workingParas.length,
+              failedStartIndex: start,
+            },
+          },
+          { persist: false }
+        );
+        await abortableSleep(140, abortCtrl.signal);
+        const batchOut = srcParas.slice(start, end).map((p) => replaceEntitiesSinglePass(p, matcher));
+        workingParas.push(...batchOut);
+        const partialText = workingParas.join("\n\n");
+        patchTranslateItem(itemId, (d) => ({
+          ...d,
+          aiRawText: partialText,
+          finalText: partialText,
+        }));
+        setState(
+          {
+            translateJob: {
+              ...state.translateJob,
+              completedParas: workingParas.length,
+              failedStartIndex: workingParas.length,
+            },
+          },
+          { persist: false }
+        );
+      }
+      const report = `🧪 แปลจำลองเสร็จ ${totalParas} ย่อหน้า (Demo Mode) · ใส่ Gemini API Key เพื่อแปลจริงด้วย AI · Regex Guard ล็อกชื่อเฉพาะ ${(data.entities || []).length} คำ`;
+      patchTranslateItem(itemId, (d) => ({
+        ...d,
+        regexReport: report,
+      }));
+      setState(
+        {
+          aiBusy: false,
+          translateJob: {
+            ...state.translateJob,
+            status: "done",
+            completedParas: totalParas,
+            failedStartIndex: totalParas,
+            errorMessage: "",
+          },
+        },
+        { persist: false }
+      );
+      return { ok: true, demo: true, hadPreviousFinal: Boolean(startIndex === 0 && prevFinal.trim()), message: report };
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        setState(
+          {
+            aiBusy: false,
+            translateJob: {
+              ...state.translateJob,
+              status: "cancelled",
+              completedParas: workingParas.length,
+              failedStartIndex: workingParas.length,
+            },
+          },
+          { persist: false }
+        );
+        return {
+          ok: false,
+          cancelled: true,
+          message: `⏹️ หยุดแปลชั่วคราวแล้ว (เก็บแล้ว ${workingParas.length}/${totalParas} ย่อหน้า)`,
+        };
+      }
+      setState(
+        {
+          aiBusy: false,
+          translateJob: {
+            ...state.translateJob,
+            status: "error",
+            completedParas: workingParas.length,
+            failedStartIndex: workingParas.length,
+            errorMessage: err?.message || "Unknown error",
+          },
+        },
+        { persist: false }
+      );
+      return { ok: false, message: `❌ แปลจำลองไม่สำเร็จ: ${err?.message || err}` };
+    } finally {
+      if (activeTranslateAbort === abortCtrl) activeTranslateAbort = null;
+    }
+  }
+
+  // Real Gemini SSE Streaming Mode
   const meta = findTranslateItemMeta(itemId);
-  setState({ aiBusy: true }, { persist: false });
+  const resolvedEntities = buildResolvedEntities(state, itemId, data.entities);
+  const traitCatalog = getTraitCatalogPayload(state);
+  let lastBatchFailedStart = startIndex;
+  let lastBatchNum = Math.floor(startIndex / batchSize) + 1;
+
   try {
-    const res = await fetch("/api/translate/run", {
+    const res = await fetch("/api/translate/run-stream", {
       method: "POST",
       headers: buildApiHeaders(),
+      signal: abortCtrl.signal,
       body: JSON.stringify({
         sourceText: data.sourceText,
         language: meta.groupTag || "AUTO",
-        entities: data.entities || [],
+        entities: resolvedEntities,
         dialogues: data.dialogues || [],
+        traitCatalog,
+        model: state.gemini.model,
+        startIndex,
+        existingTranslated: workingParas,
+      }),
+    });
+    if (!res.ok) throw new Error(await readApiError(res));
+    if (!res.body) throw new Error("เบราว์เซอร์ไม่รองรับ Streaming Response");
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let finalOutcome = null;
+
+    const handleEvent = (ev) => {
+      if (!ev || typeof ev !== "object") return;
+      if (ev.type === "start") {
+        setState(
+          {
+            translateJob: {
+              ...state.translateJob,
+              status: "running",
+              totalParas: ev.totalParas || totalParas,
+              totalBatches: ev.totalBatches || totalBatches,
+              model: ev.model || activeModel,
+            },
+          },
+          { persist: false }
+        );
+      } else if (ev.type === "batch_start") {
+        lastBatchFailedStart = ev.fromPara ?? workingParas.length;
+        lastBatchNum = ev.batch || lastBatchNum;
+        setState(
+          {
+            translateJob: {
+              ...state.translateJob,
+              status: "running",
+              currentBatch: lastBatchNum,
+              totalBatches: ev.totalBatches || totalBatches,
+              fromPara: ev.fromPara ?? 0,
+              toPara: ev.toPara ?? 0,
+              completedParas: ev.completedParas ?? workingParas.length,
+              failedStartIndex: lastBatchFailedStart,
+            },
+          },
+          { persist: false }
+        );
+      } else if (ev.type === "batch_done") {
+        const fromIdx = Number(ev.fromPara || 0);
+        const batchParas = Array.isArray(ev.paragraphs) ? ev.paragraphs : [];
+        for (let i = 0; i < batchParas.length; i++) {
+          workingParas[fromIdx + i] = batchParas[i];
+        }
+        lastBatchFailedStart = workingParas.length;
+        const partialText = workingParas.join("\n\n");
+        patchTranslateItem(itemId, (d) => ({
+          ...d,
+          aiRawText: partialText,
+          finalText: partialText,
+        }));
+        setState(
+          {
+            translateJob: {
+              ...state.translateJob,
+              completedParas: workingParas.length,
+              failedStartIndex: workingParas.length,
+            },
+          },
+          { persist: false }
+        );
+      } else if (ev.type === "error") {
+        const failIdx = ev.failedStartIndex ?? lastBatchFailedStart;
+        setState(
+          {
+            aiBusy: false,
+            translateJob: {
+              ...state.translateJob,
+              status: "error",
+              currentBatch: ev.failedBatch || lastBatchNum,
+              completedParas: workingParas.length,
+              failedStartIndex: failIdx,
+              errorMessage: ev.message || "เกิดข้อผิดพลาดระหว่างแปล",
+            },
+          },
+          { persist: false }
+        );
+        finalOutcome = {
+          ok: false,
+          resumable: failIdx > 0 && failIdx < totalParas,
+          message: `❌ ${ev.message || "แปลไม่สำเร็จ"}`,
+        };
+      } else if (ev.type === "complete") {
+        const aiRawText = ev.aiRawText || workingParas.join("\n\n");
+        patchTranslateItem(itemId, (d) => ({
+          ...d,
+          aiRawText,
+          finalText: aiRawText,
+          regexReport: ev.regexReport || "",
+        }));
+        updateItemStatusMeta(itemId, "draft", "แปลร่างแล้ว");
+        setState(
+          {
+            aiBusy: false,
+            translateJob: {
+              ...state.translateJob,
+              status: "done",
+              completedParas: totalParas,
+              failedStartIndex: totalParas,
+              errorMessage: "",
+            },
+          },
+          { persist: false }
+        );
+        finalOutcome = {
+          ok: true,
+          demo: false,
+          hadPreviousFinal: Boolean(startIndex === 0 && prevFinal && prevFinal !== aiRawText),
+          message: ev.regexReport || "✅ แปลเสร็จเรียบร้อยแล้ว",
+        };
+      }
+    };
+
+    const flushBuffer = (rawBuf) => {
+      const blocks = rawBuf.split(/\n\n/);
+      const tail = blocks.pop() || "";
+      for (const block of blocks) {
+        const dataLines = block
+          .split("\n")
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => l.slice(5).trim());
+        if (!dataLines.length) continue;
+        try {
+          handleEvent(JSON.parse(dataLines.join("\n")));
+        } catch {
+          // ignore malformed event frames
+        }
+      }
+      return tail;
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      buffer = flushBuffer(buffer);
+      if (finalOutcome) break;
+    }
+    if (!finalOutcome && buffer.trim()) {
+      flushBuffer(`${buffer}\n\n`);
+    }
+    if (finalOutcome) return finalOutcome;
+
+    // Stream closed unexpectedly before complete/error
+    setState(
+      {
+        aiBusy: false,
+        translateJob: {
+          ...state.translateJob,
+          status: "error",
+          completedParas: workingParas.length,
+          failedStartIndex: workingParas.length,
+          errorMessage: "การเชื่อมต่อขาดหายก่อนแปลจบตอน — กด 'แปลต่อ' เพื่อทำต่อจากจุดเดิมได้",
+        },
+      },
+      { persist: false }
+    );
+    return {
+      ok: false,
+      resumable: workingParas.length > 0 && workingParas.length < totalParas,
+      message: "⚠️ การเชื่อมต่อขาดหายก่อนแปลจบตอน — กดแปลต่อได้",
+    };
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      setState(
+        {
+          aiBusy: false,
+          translateJob: {
+            ...state.translateJob,
+            status: "cancelled",
+            completedParas: workingParas.length,
+            failedStartIndex: workingParas.length,
+          },
+        },
+        { persist: false }
+      );
+      return {
+        ok: false,
+        cancelled: true,
+        message: `⏹️ หยุดแปลชั่วคราว (บันทึกแล้ว ${workingParas.length}/${totalParas} ย่อหน้า)`,
+      };
+    }
+    setState(
+      {
+        aiBusy: false,
+        translateJob: {
+          ...state.translateJob,
+          status: "error",
+          completedParas: workingParas.length,
+          failedStartIndex: workingParas.length,
+          errorMessage: err?.message || "Unknown error",
+        },
+      },
+      { persist: false }
+    );
+    return {
+      ok: false,
+      resumable: workingParas.length > 0 && workingParas.length < totalParas,
+      message: `❌ แปลด้วย Gemini ไม่สำเร็จ: ${err?.message || err}`,
+    };
+  } finally {
+    if (activeTranslateAbort === abortCtrl) activeTranslateAbort = null;
+  }
+}
+
+export async function runRetranslateParagraph(itemId, paraIdx, { instruction = "" } = {}) {
+  if (state.aiBusy || state.retranslatingPara) {
+    return { ok: false, message: "⏳ กรุณารอให้งาน AI ปัจจุบันเสร็จก่อนครับ" };
+  }
+  const data = getTranslateItemData(state, itemId);
+  const srcParas = splitParagraphs(data.sourceText);
+  const sourcePara = srcParas[paraIdx] || "";
+  if (!sourcePara.trim()) {
+    return { ok: false, message: `⚠️ ไม่พบข้อความต้นฉบับในย่อหน้า ¶${paraIdx + 1}` };
+  }
+
+  setState({ retranslatingPara: { itemId, paraIdx } }, { persist: false });
+
+  if (!isGeminiReady(state)) {
+    try {
+      await new Promise((r) => setTimeout(r, 220));
+      const matcher = buildEntityMatcher(data.entities);
+      const out = replaceEntitiesSinglePass(sourcePara, matcher);
+      patchTranslatedParagraph(itemId, paraIdx, out);
+      setState({ retranslatingPara: null }, { persist: false });
+      return {
+        ok: true,
+        demo: true,
+        paraIdx,
+        message: `🧪 แปลใหม่ย่อหน้า ¶${paraIdx + 1} แล้ว (Demo Mode · กด Undo ย้อนกลับได้)`,
+      };
+    } catch (err) {
+      setState({ retranslatingPara: null }, { persist: false });
+      return { ok: false, message: `❌ แปลใหม่ไม่สำเร็จ: ${err?.message || err}` };
+    }
+  }
+
+  const meta = findTranslateItemMeta(itemId);
+  const resolvedEntities = buildResolvedEntities(state, itemId, data.entities);
+  const traitCatalog = getTraitCatalogPayload(state);
+  const existingTranslated = splitParagraphs(data.finalText || data.aiRawText || "");
+  const prevContext = existingTranslated.slice(Math.max(0, paraIdx - 2), paraIdx).filter(Boolean);
+  const nextSourceHint = (srcParas[paraIdx + 1] || "").slice(0, 160);
+
+  try {
+    const res = await fetch("/api/translate/retranslate-paragraph", {
+      method: "POST",
+      headers: buildApiHeaders(),
+      body: JSON.stringify({
+        sourcePara,
+        paraIndex: paraIdx,
+        language: meta.groupTag || "AUTO",
+        entities: resolvedEntities,
+        dialogues: data.dialogues || [],
+        traitCatalog,
+        prevContext,
+        nextSourceHint,
+        instruction,
         model: state.gemini.model,
       }),
     });
     if (!res.ok) throw new Error(await readApiError(res));
     const result = await res.json();
-    const prevFinal = data.finalText || "";
-    const aiRawText = result.aiRawText || "";
-    const nextHistory =
-      prevFinal && prevFinal !== aiRawText ? [...(data.history || []).slice(-19), prevFinal] : data.history || [];
-
-    patchTranslateItem(itemId, (d) => ({
-      ...d,
-      aiRawText,
-      finalText: aiRawText,
-      regexReport: result.regexReport || "",
-      history: nextHistory,
-      redoStack: [],
-    }));
-    updateItemStatusMeta(itemId, "done", "แปลแล้ว");
-    setState({ aiBusy: false }, { persist: false });
-    return { ok: true, demo: false, message: result.regexReport || "✅ แปลเสร็จเรียบร้อยแล้ว" };
+    patchTranslatedParagraph(itemId, paraIdx, result.text || "");
+    setState({ retranslatingPara: null }, { persist: false });
+    return {
+      ok: true,
+      demo: false,
+      paraIdx,
+      message: `✅ [${result.model}] แปลย่อหน้า ¶${paraIdx + 1} ใหม่เรียบร้อยแล้ว (กด Undo ย้อนกลับได้)`,
+    };
   } catch (err) {
-    setState({ aiBusy: false }, { persist: false });
-    return { ok: false, message: `❌ แปลด้วย Gemini ไม่สำเร็จ: ${err.message}` };
+    setState({ retranslatingPara: null }, { persist: false });
+    return { ok: false, message: `❌ แปลย่อหน้า ¶${paraIdx + 1} ไม่สำเร็จ: ${err?.message || err}` };
   }
 }
 
@@ -1590,12 +3299,20 @@ export async function runPolishParagraph(itemId, paraIdx, { tightness, mood, cus
       pending: {
         paraIdx: idx,
         before,
-        after: `${before} [🧪 ปรับจูนจำลอง: ${label}]`,
+        after: before,
         promptLabel: `${label} · Demo Mode`,
       },
     };
   }
 
+  const resolvedEntities = (data.entities || []).map((ent) => {
+    if (ent.categoryId !== "char") return ent;
+    const res = resolveCharacterAtChapter(state, itemId, ent);
+    return {
+      ...ent,
+      resolvedStyle: res.formattedStyle,
+    };
+  });
   setState({ aiBusy: true }, { persist: false });
   try {
     const res = await fetch("/api/translate/polish", {
@@ -1607,7 +3324,7 @@ export async function runPolishParagraph(itemId, paraIdx, { tightness, mood, cus
         tightness,
         mood,
         customInstruction: customInstruction || "",
-        entities: data.entities || [],
+        entities: resolvedEntities,
         model: state.gemini.model,
       }),
     });

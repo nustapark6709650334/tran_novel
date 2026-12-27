@@ -26,10 +26,16 @@ import {
   SIDEBAR_MIN_W,
   SIDEBAR_MAX_W,
   setSidebarWidth,
-} from "./store.js?v=1";
-import { esc } from "./utils.js?v=1";
-import { renderBookshelfView } from "./views/bookshelf.js?v=1";
-import { renderTranslateView, closeTranslateFloatingUI } from "./views/translate.js?v=1";
+  initStore,
+  getVaultStats,
+  exportFullVaultBackup,
+  validateBackupPayload,
+  importFullVaultBackup,
+  estimateStorageUsage,
+} from "./store.js?v=16";
+import { esc, downloadTextFile } from "./utils.js?v=16";
+import { renderBookshelfView } from "./views/bookshelf.js?v=16";
+import { renderTranslateView, closeTranslateFloatingUI } from "./views/translate.js?v=16";
 
 const appShell = document.getElementById("appShell");
 const mainContent = document.getElementById("mainContent");
@@ -47,8 +53,8 @@ const trashBtn = document.getElementById("trashBtn");
 const trashCountEl = document.getElementById("trashCount");
 const autosaveBadge = document.getElementById("autosaveBadge");
 const autosaveText = document.getElementById("autosaveText");
+const topLogoHomeBtn = document.getElementById("topLogoHomeBtn");
 const topBrandTitleBtn = document.getElementById("topBrandTitleBtn");
-const topShelfToggleBtn = document.getElementById("topShelfToggleBtn");
 const geminiStatusBtn = document.getElementById("geminiStatusBtn");
 const geminiDot = document.getElementById("geminiDot");
 const geminiLabel = document.getElementById("geminiLabel");
@@ -64,7 +70,19 @@ const themeToggleBtn = document.getElementById("themeToggleBtn");
 const topSearchBtn = document.getElementById("topSearchBtn");
 const settingsBtn = document.getElementById("settingsBtn");
 const settingsDialog = document.getElementById("settingsDialog");
+const sidebarStorageBtn = document.getElementById("sidebarStorageBtn");
+const storageBackendLabel = document.getElementById("storageBackendLabel");
+const storageStatsLine = document.getElementById("storageStatsLine");
+const backupIncludeHistory = document.getElementById("backupIncludeHistory");
+const backupExportBtn = document.getElementById("backupExportBtn");
+const backupImportInput = document.getElementById("backupImportInput");
+const backupPreviewBox = document.getElementById("backupPreviewBox");
+const backupPreviewStats = document.getElementById("backupPreviewStats");
+const backupCancelImportBtn = document.getElementById("backupCancelImportBtn");
+const backupConfirmImportBtn = document.getElementById("backupConfirmImportBtn");
+const backupStatusMsg = document.getElementById("backupStatusMsg");
 const themePresetGrid = document.getElementById("themePresetGrid");
+let pendingBackupPayload = null;
 const uiLanguageSelect = document.getElementById("uiLanguageSelect");
 const menuToggleBtn = document.getElementById("menuToggleBtn");
 const sidebarScrim = document.getElementById("sidebarScrim");
@@ -350,8 +368,8 @@ function openConflictDialog(conflict) {
     trashConflictTitle.textContent = "พบบทสนทนาซ้ำกับของที่ใช้อยู่";
     trashConflictDesc.textContent = "มีประโยคคำพูดนี้ในรายการคู่สนทนาแล้ว กรุณาเลือกวิธีจัดการ:";
     trashConflictCompare.innerHTML = `
-      <div class="conflict-box"><strong>ของที่ใช้อยู่</strong><div>${esc(conflict.existing.speaker)} → ${esc(conflict.existing.listener)}</div><div>แทนตัว: ${esc(conflict.existing.selfPronoun || "-")}</div></div>
-      <div class="conflict-box"><strong>ในถังขยะ</strong><div>${esc(e.payload.speaker)} → ${esc(e.payload.listener)}</div><div>แทนตัว: ${esc(e.payload.selfPronoun || "-")}</div></div>
+      <div class="conflict-box"><strong>ของที่ใช้อยู่</strong><div>${esc(conflict.existing.speaker)} → ${esc(conflict.existing.listener)}</div><div>คำแทนตัวเอง: ${esc(conflict.existing.selfPronoun || "-")}</div></div>
+      <div class="conflict-box"><strong>ในถังขยะ</strong><div>${esc(e.payload.speaker)} → ${esc(e.payload.listener)}</div><div>คำแทนตัวเอง: ${esc(e.payload.selfPronoun || "-")}</div></div>
     `;
     trashConflictActions.innerHTML = `
       <button type="button" class="btn ghost" data-resolve="cancel">ยกเลิก</button>
@@ -386,7 +404,7 @@ function renderGeminiStatus(state) {
 }
 
 function renderShell(state, meta = { reason: "state" }) {
-  document.documentElement.dataset.themePreset = state.themePreset || "editorial";
+  document.documentElement.dataset.theme = state.themePreset || "editorial";
   if (uiLanguageSelect && uiLanguageSelect.value !== (state.uiLanguage || "th")) {
     uiLanguageSelect.value = state.uiLanguage || "th";
   }
@@ -407,19 +425,42 @@ function renderShell(state, meta = { reason: "state" }) {
   }
 
   const onShelf = Boolean(state.showBookshelf);
+  topLogoHomeBtn?.classList.toggle("on-home", onShelf);
   topBrandTitleBtn?.classList.toggle("active", !onShelf);
-  topShelfToggleBtn?.classList.toggle("active", onShelf);
+  if (topLogoHomeBtn) {
+    if (onShelf) topLogoHomeBtn.setAttribute("aria-current", "page");
+    else topLogoHomeBtn.removeAttribute("aria-current");
+  }
   if (topBrandTitleBtn) {
     if (!onShelf) topBrandTitleBtn.setAttribute("aria-current", "page");
     else topBrandTitleBtn.removeAttribute("aria-current");
   }
-  if (topShelfToggleBtn) {
-    if (onShelf) topShelfToggleBtn.setAttribute("aria-current", "page");
-    else topShelfToggleBtn.removeAttribute("aria-current");
+
+  if (topSearchBtn) {
+    const label = onShelf
+      ? "ค้นหาชื่อเรื่องในชั้นหนังสือ (⌘K / Ctrl+K)"
+      : state.translateState?.showTagStudio
+        ? "ค้นหาคำเฉพาะในพจนานุกรม Tag (⌘K / Ctrl+K)"
+        : state.translateState?.showDialogueStudio
+          ? "ค้นหาคู่สนทนา / นิสัยการพูด (⌘K / Ctrl+K)"
+          : "ค้นหาข้อความหรือ Tag ในตอนนี้ (⌘K / Ctrl+K)";
+    topSearchBtn.title = label;
+    topSearchBtn.setAttribute("aria-label", label);
   }
 
   autosaveBadge.classList.toggle("saving", state.saveStatus === "saving");
-  autosaveText.textContent = state.saveStatus === "saving" ? "กำลังบันทึก..." : "บันทึกอัตโนมัติแล้ว";
+  autosaveBadge.classList.toggle("error", state.saveStatus === "error");
+  autosaveText.textContent =
+    state.saveStatus === "error"
+      ? state.storageWarning || "บันทึกไม่สำเร็จ (พื้นที่เต็ม)"
+      : state.saveStatus === "saving"
+        ? "กำลังบันทึก..."
+        : "บันทึกอัตโนมัติแล้ว";
+
+  if (storageBackendLabel) {
+    storageBackendLabel.textContent =
+      state.storageBackend === "indexeddb" ? "IndexedDB + FastAPI" : "LocalStorage + FastAPI";
+  }
 
   renderGeminiStatus(state);
 
@@ -443,6 +484,9 @@ function renderShell(state, meta = { reason: "state" }) {
     state.translateState,
     state.gemini,
     state.aiBusy,
+    state.translateJob,
+    state.retranslatingPara,
+    state.storageBackend,
     state.backendOnline,
     state.trash,
   ];
@@ -459,18 +503,19 @@ function renderShell(state, meta = { reason: "state" }) {
 }
 
 /* ===== Top Bar Actions ===== */
+topLogoHomeBtn?.addEventListener("click", () => {
+  closeContextMenu();
+  openBookshelf();
+  appShell.classList.remove("sidebar-open");
+  topLogoHomeBtn.blur();
+});
+
 topBrandTitleBtn?.addEventListener("click", () => {
   closeContextMenu();
   if (getState().showBookshelf) {
     const first = getActiveGroup(getState());
     if (first) openBook(first.id);
   }
-  appShell.classList.remove("sidebar-open");
-});
-
-topShelfToggleBtn?.addEventListener("click", () => {
-  closeContextMenu();
-  openBookshelf();
   appShell.classList.remove("sidebar-open");
 });
 
@@ -721,7 +766,7 @@ geminiSaveBtn.addEventListener("click", () => {
 
 // Fallback for browsers without <dialog closedby="any">
 if (!("closedBy" in HTMLDialogElement.prototype)) {
-  [geminiDialog, renameDialog, trashDialog, trashConflictDialog, settingsDialog].forEach((dlg) => {
+  [geminiDialog, renameDialog, trashDialog, trashConflictDialog, settingsDialog, document.getElementById("skipChapterDialog")].forEach((dlg) => {
     if (!dlg) return;
     dlg.addEventListener("click", (event) => {
       if (event.target !== dlg) return;
@@ -737,15 +782,152 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
 }
 
 /* ===== Search & Settings ===== */
+function triggerContextualSearch() {
+  if (getState().showBookshelf) {
+    const input = document.getElementById("shelfSearchInput");
+    if (input) {
+      input.focus({ preventScroll: true });
+      input.select();
+    }
+    return;
+  }
+  window.dispatchEvent(new CustomEvent("toggle-stage-search"));
+}
+
 if (topSearchBtn) {
-  topSearchBtn.addEventListener("click", () => {
-    window.dispatchEvent(new CustomEvent("toggle-stage-search"));
-  });
+  topSearchBtn.addEventListener("click", triggerContextualSearch);
+}
+
+document.addEventListener("keydown", (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && getState().showBookshelf) {
+    event.preventDefault();
+    triggerContextualSearch();
+  }
+});
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "0 KB";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function refreshStorageStats() {
+  if (!storageStatsLine) return;
+  const stats = getVaultStats(getState());
+  const backendLabel = stats.storageBackend === "indexeddb" ? "IndexedDB" : "localStorage";
+  const usage = await estimateStorageUsage();
+  const usageText = usage.supported
+    ? ` · พื้นที่ใช้ไป ${formatBytes(usage.usageBytes)}${usage.quotaBytes ? ` / ${formatBytes(usage.quotaBytes)}` : ""}`
+    : "";
+  storageStatsLine.textContent = `${backendLabel} · ${stats.groups} เรื่อง · ${stats.chapters} ตอน · ${stats.traits} แม่สี · ${stats.relations} ความสัมพันธ์${usageText}`;
+}
+
+function showBackupStatus(msg, kind = "ok") {
+  if (!backupStatusMsg) return;
+  if (!msg) {
+    backupStatusMsg.hidden = true;
+    return;
+  }
+  backupStatusMsg.hidden = false;
+  backupStatusMsg.className = `inline-toast ${kind}`;
+  backupStatusMsg.textContent = msg;
+}
+
+function openSettingsWithStats() {
+  if (!settingsDialog) return;
+  showBackupStatus("");
+  refreshStorageStats();
+  settingsDialog.showModal();
 }
 
 if (settingsBtn && settingsDialog) {
-  settingsBtn.addEventListener("click", () => {
-    settingsDialog.showModal();
+  settingsBtn.addEventListener("click", openSettingsWithStats);
+}
+
+if (sidebarStorageBtn && settingsDialog) {
+  sidebarStorageBtn.addEventListener("click", openSettingsWithStats);
+}
+
+if (backupExportBtn) {
+  backupExportBtn.addEventListener("click", () => {
+    const includeHistory = Boolean(backupIncludeHistory?.checked);
+    const payload = exportFullVaultBackup({ includeHistory });
+    const datePart = new Date().toISOString().slice(0, 10);
+    const filename = `ai-novel-translator-backup-${datePart}.json`;
+    downloadTextFile(filename, JSON.stringify(payload, null, 2), "application/json;charset=utf-8");
+    showBackupStatus(
+      `📤 สำรองข้อมูลสำเร็จ: ${filename} (${payload.stats.groups} เรื่อง · ${payload.stats.chapters} ตอน · ไม่รวม API Key)`,
+      "ok"
+    );
+  });
+}
+
+if (backupImportInput) {
+  backupImportInput.addEventListener("change", () => {
+    const file = backupImportInput.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || "{}"));
+        const check = validateBackupPayload(parsed);
+        if (!check.ok) {
+          pendingBackupPayload = null;
+          if (backupPreviewBox) backupPreviewBox.hidden = true;
+          showBackupStatus(`⚠️ ${check.error}`, "warn");
+          return;
+        }
+        pendingBackupPayload = parsed;
+        const s = check.summary;
+        const when = s.exportedAt ? new Date(s.exportedAt).toLocaleString("th-TH") : "ไม่ระบุเวลา";
+        if (backupPreviewStats) {
+          backupPreviewStats.textContent = `ไฟล์: ${file.name} · v${s.schemaVersion} · สำรองเมื่อ ${when} · ${s.groups} เรื่อง · ${s.chapters} ตอน · ${s.traits} แม่สี · ${s.relations} ความสัมพันธ์${s.relationMilestones ? ` · ${s.relationMilestones} จุดเปลี่ยนความสัมพันธ์` : ""}`;
+        }
+        if (backupPreviewBox) backupPreviewBox.hidden = false;
+        showBackupStatus("");
+      } catch {
+        pendingBackupPayload = null;
+        if (backupPreviewBox) backupPreviewBox.hidden = true;
+        showBackupStatus("⚠️ ไม่สามารถอ่านไฟล์ JSON ได้ กรุณาตรวจสอบไฟล์สำรอง", "warn");
+      }
+    };
+    reader.readAsText(file, "utf-8");
+    backupImportInput.value = "";
+  });
+}
+
+if (backupCancelImportBtn) {
+  backupCancelImportBtn.addEventListener("click", () => {
+    pendingBackupPayload = null;
+    if (backupPreviewBox) backupPreviewBox.hidden = true;
+  });
+}
+
+if (backupConfirmImportBtn) {
+  backupConfirmImportBtn.addEventListener("click", async () => {
+    if (!pendingBackupPayload) return;
+    const mode = document.querySelector('input[name="backupImportMode"]:checked')?.value || "merge";
+    backupConfirmImportBtn.disabled = true;
+    try {
+      const res = await importFullVaultBackup(pendingBackupPayload, { mode });
+      if (!res.ok) {
+        showBackupStatus(`⚠️ ${res.error || "นำเข้าไม่สำเร็จ"}`, "warn");
+        return;
+      }
+      pendingBackupPayload = null;
+      if (backupPreviewBox) backupPreviewBox.hidden = true;
+      const st = res.stats;
+      const detail =
+        res.mode === "replace"
+          ? `กู้คืนทับทั้งหมดสำเร็จ (${st.addedGroups} เรื่อง · ${st.addedChapters} ตอน · คง API Key เดิม)`
+          : `รวมข้อมูลสำเร็จ: +${st.addedGroups} เรื่อง · +${st.addedChapters} ตอน${st.copiedChapters ? ` · สร้างสำเนาชนกัน ${st.copiedChapters} ตอน` : ""} · +${st.addedTraits} แม่สี · +${st.addedRelations} ความสัมพันธ์`;
+      showBackupStatus(`✅ ${detail}`, "ok");
+      refreshStorageStats();
+    } catch (err) {
+      showBackupStatus(`❌ นำเข้าไม่สำเร็จ: ${err?.message || err}`, "warn");
+    } finally {
+      backupConfirmImportBtn.disabled = false;
+    }
   });
 }
 
@@ -865,4 +1047,6 @@ trashListEl.addEventListener("click", (event) => {
 /* ===== Boot ===== */
 subscribe(renderShell);
 renderShell(getState(), { reason: "boot" });
-syncBackendHealth();
+initStore().finally(() => {
+  syncBackendHealth();
+});

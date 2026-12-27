@@ -10,7 +10,7 @@
     } catch {}
   </script>
   <title>AI Novel Translator</title>
-  <link rel="stylesheet" href="./styles/theme.css?v=1" />
+  <link rel="stylesheet" href="./styles/theme.css?v=16" />
 </head>
 <body>
   <div id="appShell" class="app-shell">
@@ -79,13 +79,13 @@
           <span id="trashCount" class="nav-meta">0</span>
         </button>
 
-        <div class="sidebar-footer" title="Local Storage + FastAPI Gemini Backend">
+        <button id="sidebarStorageBtn" type="button" class="sidebar-footer sidebar-footer-btn" title="คลิกเพื่อเปิดหน้าสำรอง/กู้คืนข้อมูลทั้งคลัง (.JSON)">
           <div class="rail-row">
             <span class="rail-icon" aria-hidden="true">💾</span>
-            <span class="sidebar-label sidebar-expand-only" style="padding: 0;">Local Storage + FastAPI</span>
+            <span id="storageBackendLabel" class="sidebar-label sidebar-expand-only" style="padding: 0;">IndexedDB + FastAPI</span>
           </div>
-          <code class="sidebar-expand-only">AI Novel Translator</code>
-        </div>
+          <code class="sidebar-expand-only">สำรองข้อมูล (.JSON)</code>
+        </button>
       </div>
       <div id="sidebarResizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="ลากเพื่อปรับความกว้างแถบซ้าย" title="ลากเพื่อปรับความกว้างแถบซ้าย"></div>
     </aside>
@@ -94,15 +94,11 @@
     <header class="topbar">
       <div class="topbar-left">
         <button id="menuToggleBtn" type="button" class="menu-toggle" aria-label="เปิด/ปิดเมนู">☰</button>
-        <div class="top-brand" aria-hidden="true">A</div>
+        <button id="topLogoHomeBtn" type="button" class="top-brand top-brand-btn" title="กลับหน้าชั้นหนังสือ (Home)" aria-label="กลับหน้าชั้นหนังสือ">A</button>
         <nav class="top-tabs" aria-label="เมนูหลัก">
           <button id="topBrandTitleBtn" type="button" class="top-tab active" aria-current="page">
             <span aria-hidden="true">🌐</span>
             <span class="tab-label">AI Novel Translator</span>
-          </button>
-          <button id="topShelfToggleBtn" type="button" class="top-tab">
-            <span aria-hidden="true">📚</span>
-            <span class="tab-label">ชั้นหนังสือ</span>
           </button>
         </nav>
       </div>
@@ -273,9 +269,47 @@
         <label for="uiLanguageSelect">🌐 ภาษาหน้าเว็บ (UI Language)</label>
         <select id="uiLanguageSelect" class="select">
           <option value="th">ภาษาไทย (ค่าเริ่มต้น)</option>
-          <option value="en">English (เตรียมรองรับในเฟสถัดไป)</option>
+          <option value="en" disabled>English (กำลังพัฒนา)</option>
         </select>
         <small>บันทึกค่าลงเครื่องอัตโนมัติ พร้อมขยายระบบแปลเมนูหลายภาษาในอนาคต</small>
+      </div>
+
+      <div class="field settings-backup-box">
+        <label>💾 คลังข้อมูล &amp; สำรอง / กู้คืนทั้งคลัง (.JSON)</label>
+        <div id="storageStatsLine" class="backup-stats-bar">กำลังคำนวณขนาดคลัง...</div>
+        <label class="checkbox-row" style="margin-bottom:4px;">
+          <input id="backupIncludeHistory" type="checkbox" />
+          <span>รวมประวัติ Undo/Redo ลงในไฟล์สำรอง (ไฟล์จะใหญ่ขึ้น)</span>
+        </label>
+        <div class="btn-row" style="flex-wrap:wrap;gap:8px;">
+          <button id="backupExportBtn" type="button" class="btn primary">📤 สำรองข้อมูลทั้งคลัง (.JSON)</button>
+          <label class="btn" title="นำเข้าไฟล์สำรอง .json">
+            📥 นำเข้า / กู้คืน (.JSON)
+            <input id="backupImportInput" type="file" accept=".json,application/json" hidden />
+          </label>
+        </div>
+        <small>🔒 เพื่อความปลอดภัย ไฟล์สำรองจะ<strong>ไม่รวม Gemini API Key</strong> และตอนนำเข้าจะคงคีย์ในเครื่องนี้ไว้เสมอ</small>
+
+        <div id="backupPreviewBox" class="backup-preview-box" hidden>
+          <strong id="backupPreviewTitle">📦 ตรวจสอบไฟล์สำรองก่อนนำเข้า</strong>
+          <div id="backupPreviewStats" class="backup-stats-bar"></div>
+          <div class="backup-mode-radios" role="radiogroup" aria-label="เลือกโหมดการนำเข้า">
+            <label class="checkbox-row" style="margin:0;">
+              <input type="radio" name="backupImportMode" value="merge" checked />
+              <span><strong>รวมเข้ากับคลังเดิม (แนะนำ)</strong> — เพิ่มเรื่อง/ตอน/แม่สีใหม่ ถ้าชนกันจะสร้างสำเนาแยก</span>
+            </label>
+            <label class="checkbox-row" style="margin:0;">
+              <input type="radio" name="backupImportMode" value="replace" />
+              <span><strong>กู้คืนทับทั้งหมด</strong> — ล้างคลังเดิมแล้วแทนที่ด้วยไฟล์สำรอง (คง API Key เดิม)</span>
+            </label>
+          </div>
+          <div class="btn-row end">
+            <button id="backupCancelImportBtn" type="button" class="btn ghost mini-submit">ยกเลิก</button>
+            <button id="backupConfirmImportBtn" type="button" class="btn primary mini-submit">✓ ยืนยันการนำเข้า</button>
+          </div>
+        </div>
+
+        <div id="backupStatusMsg" class="inline-toast" hidden></div>
       </div>
 
       <div class="dialog-actions">
@@ -301,6 +335,28 @@
     </div>
   </dialog>
 
-  <script type="module" src="./js/app.js?v=1"></script>
+  <!-- Skip Unfinished Chapter Confirmation Dialog -->
+  <dialog id="skipChapterDialog" closedby="any" aria-labelledby="skipChapterTitle">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h2 id="skipChapterTitle">⏭️ กำลังข้ามตอนที่ยังไม่เสร็จ</h2>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" aria-label="ปิดหน้าต่าง">✕</button>
+        </form>
+      </div>
+      <p id="skipChapterDesc" class="trash-hint"></p>
+      <div id="skipChapterList" class="dlg-summary-chips" style="margin-bottom:12px;"></div>
+      <label class="checkbox-row">
+        <input id="skipNoticeMuteToday" type="checkbox" />
+        <span>ไม่ต้องแจ้งเตือนอีกในวันนี้</span>
+      </label>
+      <div class="dialog-actions">
+        <button id="skipChapterCancelBtn" type="button" class="btn ghost">ยกเลิก</button>
+        <button id="skipChapterConfirmBtn" type="button" class="btn primary">เปิดตอนนี้เลย →</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="./js/app.js?v=16"></script>
 </body>
 </html>

@@ -1,10 +1,11 @@
+import json
 import os
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -13,9 +14,12 @@ from .gemini_service import (
     polish_paragraph,
     resolve_api_key,
     resolve_model,
+    retranslate_single_paragraph,
     scan_entities_and_dialogues,
+    split_paragraphs,
     test_gemini_key,
     translate_chapter,
+    translate_chapter_stream,
 )
 
 load_dotenv()
@@ -56,6 +60,25 @@ class TranslateRunRequest(BaseModel):
     language: str = "AUTO"
     entities: list[dict[str, Any]] = Field(default_factory=list)
     dialogues: list[dict[str, Any]] = Field(default_factory=list)
+    traitCatalog: list[dict[str, Any]] = Field(default_factory=list)
+    model: str | None = None
+
+
+class TranslateStreamRequest(TranslateRunRequest):
+    startIndex: int = Field(default=0, ge=0)
+    existingTranslated: list[str] = Field(default_factory=list)
+
+
+class RetranslateParaRequest(BaseModel):
+    sourcePara: str = ""
+    paraIndex: int = Field(default=0, ge=0)
+    language: str = "AUTO"
+    entities: list[dict[str, Any]] = Field(default_factory=list)
+    dialogues: list[dict[str, Any]] = Field(default_factory=list)
+    traitCatalog: list[dict[str, Any]] = Field(default_factory=list)
+    prevContext: list[str] = Field(default_factory=list)
+    nextSourceHint: str = ""
+    instruction: str = ""
     model: str | None = None
 
 
@@ -124,6 +147,74 @@ async def api_translate_run(
             dialogues=payload.dialogues,
             api_key=api_key,
             model=payload.model,
+            trait_catalog=payload.traitCatalog,
+        )
+    except GeminiError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.post("/api/translate/run-stream")
+async def api_translate_run_stream(
+    request: Request,
+    payload: TranslateStreamRequest,
+    x_gemini_api_key: str | None = Header(default=None),
+) -> StreamingResponse:
+    api_key = resolve_api_key(x_gemini_api_key)
+    if not api_key:
+        raise HTTPException(status_code=400, detail="ยังไม่ได้ใส่ Gemini API Key กรุณาตั้งค่าที่มุมขวาบน")
+    if not split_paragraphs(payload.sourceText):
+        raise HTTPException(status_code=400, detail="ยังไม่มีข้อความต้นฉบับสำหรับแปล")
+
+    async def event_gen():
+        try:
+            async for ev in translate_chapter_stream(
+                source_text=payload.sourceText,
+                language=payload.language,
+                entities=payload.entities,
+                dialogues=payload.dialogues,
+                api_key=api_key,
+                model=payload.model,
+                trait_catalog=payload.traitCatalog,
+                start_index=payload.startIndex,
+                existing_translated=payload.existingTranslated,
+                is_disconnected=request.is_disconnected,
+            ):
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        except GeminiError as exc:
+            err_payload = {
+                "type": "error",
+                "message": exc.message,
+                "statusCode": exc.status_code,
+                "failedStartIndex": payload.startIndex,
+            }
+            yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/translate/retranslate-paragraph")
+async def api_retranslate_paragraph(
+    payload: RetranslateParaRequest,
+    x_gemini_api_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    api_key = resolve_api_key(x_gemini_api_key)
+    try:
+        return await retranslate_single_paragraph(
+            source_para=payload.sourcePara,
+            para_index=payload.paraIndex,
+            language=payload.language,
+            entities=payload.entities,
+            dialogues=payload.dialogues,
+            api_key=api_key,
+            model=payload.model,
+            trait_catalog=payload.traitCatalog,
+            prev_context=payload.prevContext,
+            next_source_hint=payload.nextSourceHint,
+            instruction=payload.instruction,
         )
     except GeminiError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

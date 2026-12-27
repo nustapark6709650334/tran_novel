@@ -165,3 +165,124 @@ export function formatNovelForExport(
     plainText: blocks.join("\n\n"),
   };
 }
+
+/**
+ * Parses a trait formula string (e.g. "+สุขุม +อบอุ่น -พูดหยาบ") or array of { sign, label }
+ * into deduplicated normalized tokens. Legacy unsigned strings (e.g. "สุขุม อบอุ่น พึ่งพาได้")
+ * are split into positive ("+") tokens for seamless backward compatibility.
+ */
+export function parseTraitTokens(raw) {
+  if (!raw) return [];
+  const rawTokens = [];
+
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item) continue;
+      if (typeof item === "string") {
+        rawTokens.push(...parseTraitTokens(item));
+      } else {
+        const label = String(item.label || "").trim().replace(/^[+-]\s*/, "");
+        if (!label) continue;
+        rawTokens.push({ sign: item.sign === "-" ? "-" : "+", label });
+      }
+    }
+  } else {
+    const str = String(raw).trim();
+    if (!str) return [];
+    const hasSignedPrefix = /(?:^|[\s,])([+-])\s*[^+-\s,]/.test(str);
+    if (hasSignedPrefix) {
+      const parts = str
+        .split(/,|\s+(?=[+-][^+\-\s,])/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      parts.forEach((part, idx) => {
+        if (part.startsWith("+")) {
+          const label = part.slice(1).trim();
+          if (label) rawTokens.push({ sign: "+", label });
+        } else if (part.startsWith("-")) {
+          const label = part.slice(1).trim();
+          if (label) rawTokens.push({ sign: "-", label });
+        } else if (idx === 0 && /\s/.test(part)) {
+          // Unsigned leading legacy words before a signed token, e.g. "สุขุม อบอุ่น -พูดหยาบ"
+          for (const word of part.split(/\s+/).map((w) => w.trim()).filter(Boolean)) {
+            rawTokens.push({ sign: "+", label: word });
+          }
+        } else {
+          rawTokens.push({ sign: "+", label: part });
+        }
+      });
+    } else {
+      const parts = str
+        .split(/[,/]+|\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const label of parts) {
+        rawTokens.push({ sign: "+", label });
+      }
+    }
+  }
+
+  const dedup = new Map();
+  for (const tok of rawTokens) {
+    const key = tok.label.toLowerCase();
+    if (dedup.has(key)) dedup.delete(key);
+    dedup.set(key, tok);
+  }
+  return [...dedup.values()];
+}
+
+export function formatTraitTokens(tokens) {
+  const normalized = parseTraitTokens(tokens);
+  if (!normalized.length) return "";
+  return normalized.map((t) => `${t.sign}${t.label}`).join(" ");
+}
+
+/**
+ * Resolves a base trait formula with sequential delta formulas (e.g. from character milestones).
+ * Rule: "-X" removes an existing "+X" into `removed`; if "+X" was not present, "-X" becomes an
+ * active negative constraint in `negative`. "+X" always activates X and clears any prior "-X".
+ */
+export function resolveTraitFormula(baseRaw, deltaRaws = []) {
+  const posMap = new Map();
+  const negMap = new Map();
+  const removedMap = new Map();
+
+  for (const { sign, label } of parseTraitTokens(baseRaw)) {
+    const key = label.toLowerCase();
+    if (sign === "-") {
+      posMap.delete(key);
+      negMap.set(key, label);
+    } else {
+      negMap.delete(key);
+      posMap.set(key, label);
+    }
+  }
+
+  for (const deltaRaw of deltaRaws || []) {
+    for (const { sign, label } of parseTraitTokens(deltaRaw)) {
+      const key = label.toLowerCase();
+      if (sign === "+") {
+        posMap.set(key, label);
+        negMap.delete(key);
+        removedMap.delete(key);
+      } else {
+        if (posMap.has(key)) {
+          posMap.delete(key);
+          removedMap.set(key, label);
+        } else {
+          negMap.set(key, label);
+        }
+      }
+    }
+  }
+
+  const positive = [...posMap.values()];
+  const negative = [...negMap.values()];
+  const removed = [...removedMap.values()];
+  const formatted = [
+    ...positive.map((l) => `+${l}`),
+    ...negative.map((l) => `-${l}`),
+  ].join(" ");
+
+  return { positive, negative, removed, formatted };
+}

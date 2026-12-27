@@ -51,6 +51,173 @@ def _extract_json_block(raw_text: str) -> Any:
     return json.loads(cleaned)
 
 
+def _build_char_lookup(entities: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    lookup: dict[str, dict[str, Any]] = {}
+    for ent in entities or []:
+        if str(ent.get("categoryId", "")).strip() != "char":
+            continue
+        keys = [str(ent.get("source", "")).strip(), str(ent.get("target", "")).strip()]
+        aliases_raw = str(ent.get("aliases", "")).strip()
+        if aliases_raw:
+            keys.extend(a.strip() for a in aliases_raw.split(",") if a.strip())
+        for key in keys:
+            if key:
+                lookup[key.lower()] = ent
+    return lookup
+
+
+def _text_contains_term(text_lower: str, term: str) -> bool:
+    t = term.strip().lower()
+    if not t:
+        return False
+    if _is_word_char(t[0]) and _is_word_char(t[-1]):
+        return bool(re.search(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])", text_lower))
+    return t in text_lower
+
+
+def _filter_dialogues_for_batch(
+    batch_text: str, dialogues: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    if not dialogues:
+        return []
+    low = batch_text.lower()
+    matched: list[dict[str, Any]] = []
+    for dlg in dialogues:
+        quote = str(dlg.get("quote", "")).strip().lower()
+        speaker = str(dlg.get("speaker", "")).strip()
+        snippet = quote[:40] if quote else ""
+        if (snippet and snippet in low) or (speaker and _text_contains_term(low, speaker)):
+            matched.append(dlg)
+    return matched
+
+
+def _filter_entities_for_batch(
+    batch_text: str,
+    entities: list[dict[str, Any]],
+    matched_dialogues: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    if not entities:
+        return []
+    low = batch_text.lower()
+    active_names: set[str] = set()
+    for dlg in matched_dialogues or []:
+        sp = str(dlg.get("speaker", "")).strip().lower()
+        li = str(dlg.get("listener", "")).strip().lower()
+        if sp:
+            active_names.add(sp)
+        if li:
+            active_names.add(li)
+
+    matched: list[dict[str, Any]] = []
+    for ent in entities:
+        source = str(ent.get("source", "")).strip()
+        target = str(ent.get("target", "")).strip()
+        aliases_raw = str(ent.get("aliases", "")).strip()
+        terms = [t for t in [source] + ([a.strip() for a in aliases_raw.split(",") if a.strip()] if aliases_raw else []) if t]
+        name_keys = {t.lower() for t in terms + ([target] if target else [])}
+        if (name_keys & active_names) or any(_text_contains_term(low, t) for t in terms):
+            matched.append(ent)
+    return matched
+
+
+def parse_trait_tokens(raw: Any) -> list[tuple[str, str]]:
+    """Parse signed trait formula strings (e.g. '+สุขุม +อบอุ่น -พูดหยาบ') or legacy unsigned strings."""
+    if not raw:
+        return []
+    tokens: list[tuple[str, str]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                label = str(item.get("label", "")).strip().lstrip("+-").strip()
+                if label:
+                    tokens.append(("-" if item.get("sign") == "-" else "+", label))
+            else:
+                tokens.extend(parse_trait_tokens(str(item)))
+    else:
+        text = str(raw).strip()
+        if not text:
+            return []
+        has_signed = bool(re.search(r"(?:^|[\s,])([+-])\s*[^+\-\s,]", text))
+        if has_signed:
+            parts = [p.strip() for p in re.split(r",|\s+(?=[+-][^+\-\s,])", text) if p.strip()]
+            for idx, part in enumerate(parts):
+                if part.startswith("+"):
+                    label = part[1:].strip()
+                    if label:
+                        tokens.append(("+", label))
+                elif part.startswith("-"):
+                    label = part[1:].strip()
+                    if label:
+                        tokens.append(("-", label))
+                elif idx == 0 and re.search(r"\s", part):
+                    for word in [w.strip() for w in part.split() if w.strip()]:
+                        tokens.append(("+", word))
+                else:
+                    tokens.append(("+", part))
+        else:
+            parts = [p.strip() for p in re.split(r"[,/]+|\s+", text) if p.strip()]
+            for label in parts:
+                tokens.append(("+", label))
+
+    dedup: dict[str, tuple[str, str]] = {}
+    for sign, label in tokens:
+        key = label.lower()
+        if key in dedup:
+            del dedup[key]
+        dedup[key] = (sign, label)
+    return list(dedup.values())
+
+
+def _split_pos_neg(raw: Any) -> tuple[list[str], list[str]]:
+    pos: list[str] = []
+    neg: list[str] = []
+    for sign, label in parse_trait_tokens(raw):
+        if sign == "-":
+            neg.append(label)
+        else:
+            pos.append(label)
+    return pos, neg
+
+
+def _format_used_traits_block(
+    batch_entities: list[dict[str, Any]],
+    batch_dialogues: list[dict[str, Any]],
+    trait_catalog: list[dict[str, Any]] | None = None,
+) -> str:
+    """Include descriptions ONLY for atomic traits actually referenced in the current batch."""
+    if not trait_catalog:
+        return ""
+    catalog_map: dict[str, tuple[str, str]] = {}
+    for item in trait_catalog:
+        label = str(item.get("label", "")).strip()
+        desc = str(item.get("desc", "")).strip()
+        if label and desc:
+            catalog_map[label.lower()] = (label, desc)
+    if not catalog_map:
+        return ""
+
+    used_keys: list[str] = []
+    seen: set[str] = set()
+
+    def collect(raw_val: Any) -> None:
+        for _sign, label in parse_trait_tokens(raw_val):
+            key = label.lower()
+            if key in catalog_map and key not in seen:
+                seen.add(key)
+                used_keys.append(key)
+
+    for ent in batch_entities:
+        if str(ent.get("categoryId", "")).strip() == "char":
+            collect(ent.get("resolvedStyle") or ent.get("defaultStyle") or "")
+            collect(ent.get("preferences") or "")
+    for dlg in batch_dialogues:
+        collect(dlg.get("speechStyle") or "")
+
+    if not used_keys:
+        return ""
+    return "\n".join(f"- {catalog_map[k][0]}: {catalog_map[k][1]}" for k in used_keys)
+
+
 def _format_entities_block(entities: list[dict[str, Any]]) -> str:
     if not entities:
         return "(ยังไม่มีตารางคำเฉพาะ)"
@@ -61,38 +228,137 @@ def _format_entities_block(entities: list[dict[str, Any]]) -> str:
         if not source or not target:
             continue
         aliases = str(ent.get("aliases", "")).strip()
+        cat_id = str(ent.get("categoryId", "")).strip()
+        gender = str(ent.get("gender", "")).strip()
+        raw_style = str(ent.get("resolvedStyle") or ent.get("defaultStyle") or "").strip()
+        raw_prefs = str(ent.get("preferences") or "").strip()
+        raw_skills = str(ent.get("resolvedSkills") or "").strip()
+        def_self = str(ent.get("defaultSelfPronoun") or "").strip()
+        def_part = str(ent.get("defaultParticle") or "").strip()
         note = str(ent.get("note", "")).strip()
+
         parts = [f"- {source} => {target}"]
         if aliases:
             parts.append(f"(aliases: {aliases})")
+        meta: list[str] = []
+        if cat_id == "char" and gender and gender != "ไม่ระบุ":
+            meta.append(f"เพศ: {gender}")
+        if cat_id == "char" and def_self:
+            meta.append(f"คำแทนตัวประจำตัว: {def_self}")
+        if cat_id == "char" and def_part:
+            meta.append(f"หางเสียงประจำตัว: {def_part}")
+        if cat_id == "char" and raw_style:
+            core_pos, core_neg = _split_pos_neg(raw_style)
+            if core_pos:
+                meta.append(f"แก่นตัวตน: {', '.join(core_pos)}")
+            if core_neg:
+                meta.append(f"ข้อห้ามประจำตัว: ห้าม{', '.join(core_neg)}")
+        if cat_id == "char" and raw_prefs:
+            pref_pos, pref_neg = _split_pos_neg(raw_prefs)
+            pref_parts: list[str] = []
+            if pref_pos:
+                pref_parts.append(f"ชอบ[{', '.join(pref_pos)}]")
+            if pref_neg:
+                pref_parts.append(f"ไม่ชอบ[{', '.join(pref_neg)}]")
+            if pref_parts:
+                meta.append(f"รสนิยมต่อคนอื่น: {' / '.join(pref_parts)}")
+        if cat_id == "char" and raw_skills:
+            sk_pos, sk_neg = _split_pos_neg(raw_skills)
+            sk_parts: list[str] = []
+            if sk_pos:
+                sk_parts.append(f"มี[{', '.join(sk_pos)}]")
+            if sk_neg:
+                sk_parts.append(f"ขาด/บาดเจ็บ[{', '.join(sk_neg)}]")
+            if sk_parts:
+                meta.append(f"ทักษะ/สถานะปัจจุบัน: {' / '.join(sk_parts)}")
         if note:
-            parts.append(f"[{note}]")
+            meta.append(f"บริบท: {note}")
+        if meta:
+            parts.append(f"[{' | '.join(meta)}]")
         lines.append(" ".join(parts))
     return "\n".join(lines) if lines else "(ยังไม่มีตารางคำเฉพาะ)"
 
 
-def _format_dialogues_block(dialogues: list[dict[str, Any]]) -> str:
+def _format_dialogues_block(
+    dialogues: list[dict[str, Any]],
+    entities: list[dict[str, Any]] | None = None,
+) -> str:
     if not dialogues:
         return "(ยังไม่มีกฎคู่สนทนาเฉพาะ)"
+    char_lookup = _build_char_lookup(entities)
     lines: list[str] = []
     for dlg in dialogues:
         speaker = str(dlg.get("speaker", "")).strip() or "?"
         listener = str(dlg.get("listener", "")).strip() or "?"
+        char_ent = char_lookup.get(speaker.lower())
+        gender = str(dlg.get("gender", "")).strip()
+        if (not gender or gender == "ไม่ระบุ") and char_ent:
+            gender = str(char_ent.get("gender", "")).strip()
         relation = str(dlg.get("relation", "")).strip()
+        raw_hat = str(dlg.get("speechStyle", "")).strip()
+        raw_core = str(char_ent.get("resolvedStyle") or char_ent.get("defaultStyle") or "").strip() if char_ent else ""
         self_p = str(dlg.get("selfPronoun", "")).strip()
         addr = str(dlg.get("addressTerm", "")).strip()
         particle = str(dlg.get("particle", "")).strip()
         quote = str(dlg.get("quote", "")).strip()
         short_quote = quote[:80] + ("…" if len(quote) > 80 else "")
+
+        core_pos, core_neg = _split_pos_neg(raw_core)
+        hat_pos, hat_neg = _split_pos_neg(raw_hat)
+        hat_neg_lower = {x.lower() for x in hat_neg}
+        core_pos_lower = {x.lower() for x in core_pos}
+
+        effective_core_pos = [x for x in core_pos if x.lower() not in hat_neg_lower]
+        suppressed_core = [x for x in core_pos if x.lower() in hat_neg_lower]
+        hat_forbid = [x for x in hat_neg if x.lower() not in core_pos_lower]
+
         parts = [f"- {speaker} → {listener}"]
+        if gender and gender != "ไม่ระบุ":
+            parts.append(f"เพศผู้พูด: {gender}")
         if relation:
             parts.append(f"({relation})")
+
+        if effective_core_pos:
+            parts.append(f"แก่นตัวตน(คงไว้ห้ามหลุด): {', '.join(effective_core_pos)}")
+        if core_neg:
+            parts.append(f"ข้อห้ามประจำตัว: ห้าม{', '.join(core_neg)}")
+
+        if hat_pos or suppressed_core or hat_forbid:
+            if hat_pos:
+                parts.append(f"หมวกเมื่อคุยกับ {listener}(สวมทับแก่น): {', '.join(hat_pos)}")
+            if suppressed_core:
+                parts.append(f"ลดชั่วคราวเฉพาะคู่นี้: {', '.join(suppressed_core)}")
+            if hat_forbid:
+                parts.append(f"ห้ามใช้โทน: {', '.join(hat_forbid)}")
+        elif effective_core_pos or core_neg:
+            parts.append("ใช้แก่นตัวตนตรงๆ (ไม่ใส่หมวกเฉพาะคู่)")
+
+        # 3-Tier Pronoun Resolution: (1) Dialogue explicit lock -> (2) Character Tag default -> (3) Auto by personality
+        char_def_self = str(char_ent.get("defaultSelfPronoun", "")).strip() if char_ent else ""
+        char_def_part = str(char_ent.get("defaultParticle", "")).strip() if char_ent else ""
+
         if self_p:
-            parts.append(f"แทนตัว: {self_p}")
+            parts.append(f"แทนตัวเอง: {self_p}")
+        elif char_def_self:
+            parts.append(f"แทนตัวเอง(จาก Tag ตัวละคร): {char_def_self}")
+        else:
+            parts.append("แทนตัวเอง: (อัตโนมัติตามเพศ แก่นนิสัย และความสัมพันธ์)")
+
         if addr:
             parts.append(f"เรียกอีกฝ่าย: {addr}")
-        if particle and particle != "ไม่ใส่":
+        else:
+            parts.append("เรียกอีกฝ่าย: (อัตโนมัติตามนิสัยและระดับความสัมพันธ์)")
+
+        if particle == "ไม่ใส่":
+            parts.append("หางเสียง: ไม่ใส่ (ห้ามเติม ค่ะ/ครับ)")
+        elif particle:
             parts.append(f"หางเสียง: {particle}")
+        elif char_def_part == "ไม่ใส่":
+            parts.append("หางเสียง(จาก Tag ตัวละคร): ไม่ใส่ (ห้ามเติม ค่ะ/ครับ)")
+        elif char_def_part:
+            parts.append(f"หางเสียง(จาก Tag ตัวละคร): {char_def_part}")
+        else:
+            parts.append("หางเสียง: (อัตโนมัติตามนิสัยและบริบท)")
         if short_quote:
             parts.append(f'ตัวอย่างประโยค: "{short_quote}"')
         lines.append(" | ".join(parts))
@@ -272,6 +538,7 @@ async def scan_entities_and_dialogues(
         raise GeminiError(400, "ยังไม่มีข้อความต้นฉบับสำหรับสแกน")
 
     chosen_model = resolve_model(model)
+    truncated = len(source_text) > 18000
     system_instruction = (
         "You are an expert literary translator preparing a glossary and dialogue sheet "
         "for translating an English or Japanese novel into natural Thai. "
@@ -289,7 +556,12 @@ async def scan_entities_and_dialogues(
       "source": "คำต้นฉบับที่ต้องล็อก เช่น Eldora",
       "target": "คำแปล/ทับศัพท์ไทยคงที่ เช่น เอลโดร่า",
       "categoryId": "char | place | skill | sfx",
-      "note": "คำอธิบายสั้นๆ หรือสรรพนาม"
+      "gender": "หญิง | ชาย | ไม่ระบุ (เฉพาะหมวด char)",
+      "defaultSelfPronoun": "คำแทนตัวเองประจำตัวตามนิสัย (เฉพาะหมวด char เช่น ข้า / ดิฉัน / หนู · เว้นว่างได้ถ้าไม่ชัด)",
+      "defaultParticle": "หางเสียงประจำตัว (เฉพาะหมวด char เช่น คะ / ค่ะ / ครับ / ไม่ใส่ · เว้นว่างได้ถ้าไม่ชัด)",
+      "defaultStyle": "แก่นนิสัย 2-4 คำเดี่ยวแบบมีเครื่องหมาย +/- (เฉพาะหมวด char เช่น +สุขุม +อบอุ่น -พูดหยาบ)",
+      "preferences": "รสนิยมต่อคนอื่นแบบมีเครื่องหมาย +/- (เฉพาะหมวด char เช่น +สุภาพ -กดดัน · เว้นว่างได้ถ้าต้นฉบับไม่ชัด)",
+      "note": "บริบท/โทนการแปล เช่น เมืองหลวง ขุนนางเยอะ ใช้ภาษาหรูหรา"
     }}
   ],
   "dialogues": [
@@ -297,10 +569,12 @@ async def scan_entities_and_dialogues(
       "quote": "ประโยคบทพูดต้นฉบับแบบตรงตัว",
       "speaker": "ผู้พูด",
       "listener": "ผู้ฟัง",
-      "relation": "ความสัมพันธ์ เช่น น้อง → พี่ชาย",
-      "selfPronoun": "คำแทนตัวภาษาไทย เช่น หนู / ผม / พี่ / ฉัน",
-      "addressTerm": "คำเรียกอีกฝ่าย เช่น พี่ชาย / คุณ",
-      "particle": "หางเสียง เช่น คะ / ค่ะ / ครับ / ไม่ใส่"
+      "gender": "หญิง | ชาย | ไม่ระบุ",
+      "relation": "ความสัมพันธ์/บริบทสังคม เช่น น้องสาว → พี่ชาย",
+      "speechStyle": "หมวก/ท่าทีเมื่อคุยกับคู่สนทนานี้แบบคำเดี่ยว +/- (เช่น +ขี้อ้อน -ทางการ)",
+      "selfPronoun": "คำแทนตัวเองเฉพาะคู่นี้ (เว้นว่างได้ถ้าอยากให้เลือกตามนิสัย)",
+      "addressTerm": "คำเรียกอีกฝ่ายเฉพาะคู่นี้ (เว้นว่างได้ถ้าอยากให้เลือกตามนิสัย)",
+      "particle": "หางเสียงเฉพาะคู่นี้ (เว้นว่างได้ถ้าอยากให้เลือกตามนิสัย)"
     }}
   ],
   "summary": "สรุปสั้นๆ ภาษาไทย 1 บรรทัดว่าพบอะไรบ้าง"
@@ -341,6 +615,11 @@ async def scan_entities_and_dialogues(
                 "source": src,
                 "target": tgt,
                 "categoryId": cat_id,
+                "gender": str(ent.get("gender", "")).strip() or "ไม่ระบุ" if cat_id == "char" else "",
+                "defaultSelfPronoun": str(ent.get("defaultSelfPronoun", "")).strip() if cat_id == "char" else "",
+                "defaultParticle": str(ent.get("defaultParticle", "")).strip() if cat_id == "char" else "",
+                "defaultStyle": str(ent.get("defaultStyle", "")).strip() if cat_id == "char" else "",
+                "preferences": str(ent.get("preferences", "")).strip() if cat_id == "char" else "",
                 "note": str(ent.get("note", "")).strip(),
             }
         )
@@ -357,22 +636,112 @@ async def scan_entities_and_dialogues(
                 "quote": quote,
                 "speaker": str(dlg.get("speaker", "")).strip() or "?",
                 "listener": str(dlg.get("listener", "")).strip() or "?",
+                "gender": str(dlg.get("gender", "")).strip() or "ไม่ระบุ",
                 "relation": str(dlg.get("relation", "")).strip() or "เท่าเทียม / เพื่อน",
-                "selfPronoun": str(dlg.get("selfPronoun", "")).strip() or "ฉัน",
-                "addressTerm": str(dlg.get("addressTerm", "")).strip() or "นาย / เธอ",
-                "particle": str(dlg.get("particle", "")).strip() or "ไม่ใส่",
+                "speechStyle": str(dlg.get("speechStyle", "")).strip(),
+                "selfPronoun": str(dlg.get("selfPronoun", "")).strip(),
+                "addressTerm": str(dlg.get("addressTerm", "")).strip(),
+                "particle": str(dlg.get("particle", "")).strip(),
             }
         )
 
     if not summary:
         summary = f"สแกนด้วย {chosen_model} พบคำเฉพาะใหม่ {len(clean_entities)} คำ และบทพูด {len(clean_dialogues)} ประโยค"
+    if truncated:
+        summary = f"{summary} (หมายเหตุ: สแกนช่วง 18,000 ตัวอักษรแรกของตอนยาว)"
 
     return {
         "entities": clean_entities,
         "dialogues": clean_dialogues,
         "summary": summary,
         "model": chosen_model,
+        "truncated": truncated,
     }
+
+
+_TRANSLATION_SYSTEM_INSTRUCTION = (
+    "คุณคือนักแปลนิยายมืออาชีพที่แปลภาษาอังกฤษและญี่ปุ่นเป็นภาษาไทยได้อย่างสละสลวยและเป็นธรรมชาติ "
+    "กฎเหล็ก:\n"
+    "1. แปลตรงจำนวนย่อหน้าแบบ 1:1 ตามลำดับที่ส่งให้ และส่งออกเป็น JSON array ของ string เท่านั้น\n"
+    "2. ใช้คำทับศัพท์และคำแปลเฉพาะตามตาราง Glossary อย่างเคร่งครัด พร้อมปรับโทนบรรยายตามบริบทสถานที่/ตัวละครที่แนบมา\n"
+    "3. รักษาเพศ สรรพนาม หางเสียง และยึดหลัก 'แก่นตัวตน + หมวกคู่สนทนา' — คงแก่นตัวตนของตัวละครไว้เสมอ ห้ามเปลี่ยนเป็นคนละคน (ห้ามสิงร่าง) ใช้หมวกคู่สนทนาปรับเฉพาะระดับความสุภาพ ระยะห่าง และท่าทีเฉพาะเวลาคุยกับคู่สนทนานั้น และเคารพข้อห้าม (-) อย่างเคร่งครัด หากคู่สนทนาไม่ได้ล็อกสรรพนาม/คำเรียกไว้ ให้เลือกคำแทนตัวเอง คำเรียกอีกฝ่าย และหางเสียงภาษาไทยให้สอดคล้องกับเพศ แก่นนิสัย และความสัมพันธ์ของผู้พูดอย่างเป็นธรรมชาติ\n"
+    "4. ห้ามทิ้งตัวอักษรภาษาอังกฤษหรือญี่ปุ่นปนไว้ในคำแปล ยกเว้นไม่ได้กำหนดไว้\n"
+    "5. ห้ามสรุป ตัดทอน หรือเติมข้อมูลที่ไม่มีในต้นฉบับ"
+)
+
+
+async def _translate_batch(
+    batch: list[str],
+    start: int,
+    language: str,
+    entities: list[dict[str, Any]],
+    dialogues: list[dict[str, Any]],
+    prev_context: list[str],
+    api_key: str,
+    chosen_model: str,
+    trait_catalog: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    batch_text = "\n\n".join(batch)
+    batch_dialogues = _filter_dialogues_for_batch(batch_text, dialogues)
+    batch_entities = _filter_entities_for_batch(batch_text, entities, batch_dialogues)
+    entities_block = _format_entities_block(batch_entities)
+    dialogues_block = _format_dialogues_block(batch_dialogues, entities)
+    used_traits_block = _format_used_traits_block(batch_entities, batch_dialogues, trait_catalog)
+    traits_section = (
+        f"\nพจนานุกรมแม่สีนิสัยที่ใช้ในชุดย่อหน้านี้:\n{used_traits_block}\n"
+        if used_traits_block
+        else ""
+    )
+    context_block = (
+        "\n\n".join(prev_context)
+        if prev_context
+        else "(นี่คือช่วงเปิดตอน)"
+    )
+    numbered_batch = json.dumps(batch, ensure_ascii=False, indent=2)
+
+    prompt = f"""ภาษาต้นทาง: {language}
+
+ตารางคำเฉพาะบังคับ (Glossary):
+{entities_block}
+
+กฎคู่สนทนาและสรรพนาม:
+{dialogues_block}
+{traits_section}
+บริบทย่อหน้าก่อนหน้า (ใช้เพื่อคุมน้ำเสียงและความต่อเนื่อง ห้ามแปลซ้ำ):
+{context_block}
+
+แปลย่อหน้าต่อไปนี้ทั้งหมด {len(batch)} ย่อหน้า เป็นภาษาไทย โดยคืนค่าเป็น JSON array ที่มีสมาชิก {len(batch)} ข้อเป๊ะๆ (1 ข้อต่อ 1 ย่อหน้า):
+{numbered_batch}"""
+
+    raw = await call_gemini(
+        prompt=prompt,
+        system_instruction=_TRANSLATION_SYSTEM_INSTRUCTION,
+        api_key=api_key,
+        model=chosen_model,
+        json_mode=True,
+        timeout=120.0,
+    )
+
+    try:
+        parsed = _extract_json_block(raw)
+    except json.JSONDecodeError as exc:
+        raise GeminiError(
+            502,
+            f"Gemini คืนรูปแบบข้อมูลผิดพลาดในชุดย่อหน้าที่ {start + 1}-{start + len(batch)} กรุณาลองอีกครั้ง",
+        ) from exc
+
+    if isinstance(parsed, dict):
+        parsed = parsed.get("translations") or parsed.get("paragraphs") or []
+    if not isinstance(parsed, list):
+        raise GeminiError(502, "ผลลัพธ์การแปลไม่ใช่รายการย่อหน้า กรุณาลองอีกครั้ง")
+
+    batch_out = [str(item).strip() for item in parsed]
+    while len(batch_out) < len(batch):
+        batch_out.append("(แปลไม่ครบ — กรุณากดแปลซ้ำ)")
+    if len(batch_out) > len(batch):
+        merged_tail = " ".join(batch_out[len(batch) - 1 :])
+        batch_out = batch_out[: len(batch) - 1] + [merged_tail]
+    return batch_out
 
 
 async def translate_chapter(
@@ -382,81 +751,30 @@ async def translate_chapter(
     dialogues: list[dict[str, Any]],
     api_key: str,
     model: str | None = None,
+    trait_catalog: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     paras = split_paragraphs(source_text)
     if not paras:
         raise GeminiError(400, "ยังไม่มีข้อความต้นฉบับสำหรับแปล")
 
     chosen_model = resolve_model(model)
-    entities_block = _format_entities_block(entities)
-    dialogues_block = _format_dialogues_block(dialogues)
-
-    system_instruction = (
-        "คุณคือนักแปลนิยายมืออาชีพที่แปลภาษาอังกฤษและญี่ปุ่นเป็นภาษาไทยได้อย่างสละสลวยและเป็นธรรมชาติ "
-        "กฎเหล็ก:\n"
-        "1. แปลตรงจำนวนย่อหน้าแบบ 1:1 ตามลำดับที่ส่งให้ และส่งออกเป็น JSON array ของ string เท่านั้น\n"
-        "2. ใช้คำทับศัพท์และคำแปลเฉพาะตามตาราง Glossary อย่างเคร่งครัด\n"
-        "3. รักษาสรรพนาม คำเรียก และหางเสียงตามกฎคู่สนทนา\n"
-        "4. ห้ามทิ้งตัวอักษรภาษาอังกฤษหรือญี่ปุ่นปนไว้ในคำแปล ยกเว้นไม่ได้กำหนดไว้\n"
-        "5. ห้ามสรุป ตัดทอน หรือเติมข้อมูลที่ไม่มีในต้นฉบับ"
-    )
-
     batch_size = 10
     translated_all: list[str] = []
 
     for start in range(0, len(paras), batch_size):
         batch = paras[start : start + batch_size]
         prev_context = translated_all[-2:] if translated_all else []
-        context_block = (
-            "\n\n".join(prev_context)
-            if prev_context
-            else "(นี่คือช่วงเปิดตอน)"
-        )
-        numbered_batch = json.dumps(batch, ensure_ascii=False, indent=2)
-
-        prompt = f"""ภาษาต้นทาง: {language}
-
-ตารางคำเฉพาะบังคับ (Glossary):
-{entities_block}
-
-กฎคู่สนทนาและสรรพนาม:
-{dialogues_block}
-
-บริบทย่อหน้าก่อนหน้า (ใช้เพื่อคุมน้ำเสียงและความต่อเนื่อง ห้ามแปลซ้ำ):
-{context_block}
-
-แปลย่อหน้าต่อไปนี้ทั้งหมด {len(batch)} ย่อหน้า เป็นภาษาไทย โดยคืนค่าเป็น JSON array ที่มีสมาชิก {len(batch)} ข้อเป๊ะๆ (1 ข้อต่อ 1 ย่อหน้า):
-{numbered_batch}"""
-
-        raw = await call_gemini(
-            prompt=prompt,
-            system_instruction=system_instruction,
+        batch_out = await _translate_batch(
+            batch=batch,
+            start=start,
+            language=language,
+            entities=entities,
+            dialogues=dialogues,
+            prev_context=prev_context,
             api_key=api_key,
-            model=chosen_model,
-            json_mode=True,
-            timeout=120.0,
+            chosen_model=chosen_model,
+            trait_catalog=trait_catalog,
         )
-
-        try:
-            parsed = _extract_json_block(raw)
-        except json.JSONDecodeError as exc:
-            raise GeminiError(
-                502,
-                f"Gemini คืนรูปแบบข้อมูลผิดพลาดในชุดย่อหน้าที่ {start + 1}-{start + len(batch)} กรุณาลองอีกครั้ง",
-            ) from exc
-
-        if isinstance(parsed, dict):
-            parsed = parsed.get("translations") or parsed.get("paragraphs") or []
-        if not isinstance(parsed, list):
-            raise GeminiError(502, "ผลลัพธ์การแปลไม่ใช่รายการย่อหน้า กรุณาลองอีกครั้ง")
-
-        batch_out = [str(item).strip() for item in parsed]
-        while len(batch_out) < len(batch):
-            batch_out.append("(แปลไม่ครบ — กรุณากดแปลซ้ำ)")
-        if len(batch_out) > len(batch):
-            merged_tail = " ".join(batch_out[len(batch) - 1 :])
-            batch_out = batch_out[: len(batch) - 1] + [merged_tail]
-
         translated_all.extend(batch_out)
 
     combined = "\n\n".join(translated_all)
@@ -468,6 +786,184 @@ async def translate_chapter(
         "regexReport": report,
         "model": chosen_model,
         "paragraphCount": len(paras),
+    }
+
+
+async def translate_chapter_stream(
+    source_text: str,
+    language: str,
+    entities: list[dict[str, Any]],
+    dialogues: list[dict[str, Any]],
+    api_key: str,
+    model: str | None = None,
+    trait_catalog: list[dict[str, Any]] | None = None,
+    batch_size: int = 10,
+    start_index: int = 0,
+    existing_translated: list[str] | None = None,
+    is_disconnected: Any | None = None,
+):
+    paras = split_paragraphs(source_text)
+    if not paras:
+        raise GeminiError(400, "ยังไม่มีข้อความต้นฉบับสำหรับแปล")
+
+    chosen_model = resolve_model(model)
+    safe_batch_size = max(1, int(batch_size or 10))
+    total_paras = len(paras)
+    start_idx = max(0, min(int(start_index or 0), total_paras))
+
+    translated_all: list[str] = [str(x).strip() for x in (existing_translated or [])[:start_idx]]
+    while len(translated_all) < start_idx:
+        translated_all.append("(ยังไม่แปล)")
+
+    total_batches = (total_paras + safe_batch_size - 1) // safe_batch_size
+
+    yield {
+        "type": "start",
+        "totalParas": total_paras,
+        "totalBatches": total_batches,
+        "startIndex": start_idx,
+        "model": chosen_model,
+    }
+
+    for start in range(start_idx, total_paras, safe_batch_size):
+        if is_disconnected and await is_disconnected():
+            return
+        end = min(start + safe_batch_size, total_paras)
+        batch_num = (start // safe_batch_size) + 1
+        batch = paras[start:end]
+
+        yield {
+            "type": "batch_start",
+            "batch": batch_num,
+            "totalBatches": total_batches,
+            "fromPara": start,
+            "toPara": end - 1,
+            "completedParas": len(translated_all),
+            "totalParas": total_paras,
+        }
+
+        prev_context = translated_all[-2:] if translated_all else []
+        try:
+            batch_out = await _translate_batch(
+                batch=batch,
+                start=start,
+                language=language,
+                entities=entities,
+                dialogues=dialogues,
+                prev_context=prev_context,
+                api_key=api_key,
+                chosen_model=chosen_model,
+                trait_catalog=trait_catalog,
+            )
+        except GeminiError as exc:
+            yield {
+                "type": "error",
+                "message": exc.message,
+                "statusCode": exc.status_code,
+                "failedBatch": batch_num,
+                "failedStartIndex": start,
+                "completedParas": len(translated_all),
+                "totalParas": total_paras,
+            }
+            return
+
+        guarded_batch = [apply_regex_guard(p, entities)["text"] for p in batch_out]
+        translated_all.extend(guarded_batch)
+
+        yield {
+            "type": "batch_done",
+            "batch": batch_num,
+            "totalBatches": total_batches,
+            "fromPara": start,
+            "toPara": end - 1,
+            "paragraphs": guarded_batch,
+            "completedParas": len(translated_all),
+            "totalParas": total_paras,
+        }
+
+    combined = "\n\n".join(translated_all)
+    guard = apply_regex_guard(combined, entities)
+    report = _build_regex_report(guard, chosen_model, total_paras)
+
+    yield {
+        "type": "complete",
+        "aiRawText": guard["text"],
+        "regexReport": report,
+        "model": chosen_model,
+        "paragraphCount": total_paras,
+    }
+
+
+async def retranslate_single_paragraph(
+    source_para: str,
+    para_index: int,
+    language: str,
+    entities: list[dict[str, Any]],
+    dialogues: list[dict[str, Any]],
+    api_key: str,
+    model: str | None = None,
+    trait_catalog: list[dict[str, Any]] | None = None,
+    prev_context: list[str] | None = None,
+    next_source_hint: str = "",
+    instruction: str = "",
+) -> dict[str, Any]:
+    clean_source = (source_para or "").strip()
+    if not clean_source:
+        raise GeminiError(400, "ไม่พบข้อความต้นฉบับสำหรับย่อหน้านี้")
+
+    chosen_model = resolve_model(model)
+    matched_dialogues = _filter_dialogues_for_batch(clean_source, dialogues)
+    matched_entities = _filter_entities_for_batch(clean_source, entities, matched_dialogues)
+    entities_block = _format_entities_block(matched_entities)
+    dialogues_block = _format_dialogues_block(matched_dialogues, entities)
+    used_traits_block = _format_used_traits_block(matched_entities, matched_dialogues, trait_catalog)
+    traits_section = (
+        f"\nพจนานุกรมแม่สีนิสัยที่ใช้ในย่อหน้านี้:\n{used_traits_block}\n"
+        if used_traits_block
+        else ""
+    )
+    prev_list = [str(p).strip() for p in (prev_context or []) if str(p).strip()][-2:]
+    context_block = "\n\n".join(prev_list) if prev_list else "(นี่คือย่อหน้าเปิดตอน)"
+    next_hint = (next_source_hint or "").strip()[:160]
+    next_section = f"\nตัวอย่างต้นฉบับย่อหน้าถัดไป (ใช้ดูความต่อเนื่องเท่านั้น ห้ามแปล):\n{next_hint}\n" if next_hint else ""
+    extra_line = f"\nคำสั่งเพิ่มเติมจากผู้ใช้:\n{instruction.strip()}\n" if (instruction or "").strip() else ""
+
+    system_instruction = (
+        "คุณคือนักแปลนิยายมืออาชีพที่แปลภาษาอังกฤษและญี่ปุ่นเป็นภาษาไทยได้อย่างสละสลวยและเป็นธรรมชาติ "
+        "แปลเฉพาะย่อหน้าที่กำหนดให้ตรงความหมาย รักษาชื่อเฉพาะตาม Glossary ยึดหลัก 'แก่นตัวตน + หมวกคู่สนทนา' "
+        "และเคารพข้อห้าม (-) อย่างเคร่งครัด "
+        "ตอบเฉพาะคำแปลภาษาไทยของย่อหน้านี้เพียงย่อหน้าเดียวเท่านั้น ห้ามมีคำอธิบายหรือเครื่องหมายคำพูดครอบทั้งย่อหน้า"
+    )
+    prompt = f"""ภาษาต้นทาง: {language}
+
+ตารางคำเฉพาะบังคับ (Glossary):
+{entities_block}
+
+กฎคู่สนทนาและสรรพนาม:
+{dialogues_block}
+{traits_section}
+บริบทย่อหน้าก่อนหน้า (ใช้คุมน้ำเสียงและความต่อเนื่อง ห้ามแปลซ้ำ):
+{context_block}
+{next_section}{extra_line}
+แปลย่อหน้า ¶{int(para_index) + 1} ต่อไปนี้เป็นภาษาไทยให้สละสลวย:
+{clean_source}"""
+
+    raw = await call_gemini(
+        prompt=prompt,
+        system_instruction=system_instruction,
+        api_key=api_key,
+        model=chosen_model,
+        json_mode=False,
+        timeout=60.0,
+    )
+    guard = apply_regex_guard(raw.strip(), entities)
+    return {
+        "paraIndex": int(para_index),
+        "text": guard["text"],
+        "model": chosen_model,
+        "replacedCount": guard["replaced_count"],
+        "latinLeaks": guard["latin_leaks"],
+        "jpLeaks": guard["jp_leaks"],
     }
 
 

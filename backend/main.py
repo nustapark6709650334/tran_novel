@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from .gemini_service import (
     GeminiError,
+    close_http_client,
     polish_paragraph,
     polish_paragraphs_batch,
     resolve_api_key,
@@ -31,7 +33,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 FRONTEND_INDEX = FRONTEND_DIR / "index.html"
 
-app = FastAPI(title="AI Novel Translator", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    await close_http_client()
+
+
+app = FastAPI(title="AI Novel Translator", version="1.0.0", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -56,12 +64,15 @@ class ScanRequest(BaseModel):
     language: str = "AUTO"
     existingEntities: list[dict[str, Any]] = Field(default_factory=list)
     tagCategories: list[dict[str, Any]] = Field(default_factory=list)
+    traitCatalog: list[dict[str, Any]] = Field(default_factory=list)
     model: str | None = None
 
 
 class ScanStreamRequest(ScanRequest):
     paraIndices: list[int] | None = None
     startOffset: int = Field(default=0, ge=0)
+    batchSize: int = Field(default=12, ge=3, le=25)
+    batchDelayMs: int = Field(default=0, ge=0, le=5000)
 
 
 class TranslateRunRequest(BaseModel):
@@ -70,12 +81,15 @@ class TranslateRunRequest(BaseModel):
     entities: list[dict[str, Any]] = Field(default_factory=list)
     dialogues: list[dict[str, Any]] = Field(default_factory=list)
     traitCatalog: list[dict[str, Any]] = Field(default_factory=list)
+    styleRule: str = ""
     model: str | None = None
 
 
 class TranslateStreamRequest(TranslateRunRequest):
     startIndex: int = Field(default=0, ge=0)
     existingTranslated: list[str] = Field(default_factory=list)
+    batchSize: int = Field(default=10, ge=3, le=20)
+    batchDelayMs: int = Field(default=0, ge=0, le=5000)
 
 
 class RetranslateParaRequest(BaseModel):
@@ -88,6 +102,7 @@ class RetranslateParaRequest(BaseModel):
     prevContext: list[str] = Field(default_factory=list)
     nextSourceHint: str = ""
     instruction: str = ""
+    styleRule: str = ""
     model: str | None = None
 
 
@@ -97,6 +112,7 @@ class PolishRequest(BaseModel):
     tightness: int = Field(default=55, ge=0, le=100)
     mood: int = Field(default=45, ge=0, le=100)
     customInstruction: str = ""
+    styleRule: str = ""
     entities: list[dict[str, Any]] = Field(default_factory=list)
     model: str | None = None
 
@@ -112,6 +128,7 @@ class PolishBatchRequest(BaseModel):
     tightness: int = Field(default=55, ge=0, le=100)
     mood: int = Field(default=45, ge=0, le=100)
     customInstruction: str = ""
+    styleRule: str = ""
     entities: list[dict[str, Any]] = Field(default_factory=list)
     model: str | None = None
 
@@ -130,6 +147,7 @@ class RetranslateBatchRequest(BaseModel):
     prevContext: list[str] = Field(default_factory=list)
     nextSourceHint: str = ""
     instruction: str = ""
+    styleRule: str = ""
     model: str | None = None
 
 
@@ -170,6 +188,7 @@ async def api_scan(
             api_key=api_key,
             model=payload.model,
             tag_categories=payload.tagCategories,
+            trait_catalog=payload.traitCatalog,
         )
     except GeminiError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
@@ -197,7 +216,10 @@ async def api_scan_stream(
                 model=payload.model,
                 para_indices=payload.paraIndices,
                 start_offset=payload.startOffset,
+                batch_size=payload.batchSize,
+                batch_delay_ms=payload.batchDelayMs,
                 tag_categories=payload.tagCategories,
+                trait_catalog=payload.traitCatalog,
                 is_disconnected=request.is_disconnected,
             ):
                 yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
@@ -232,6 +254,7 @@ async def api_translate_run(
             api_key=api_key,
             model=payload.model,
             trait_catalog=payload.traitCatalog,
+            style_rule=payload.styleRule,
         )
     except GeminiError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
@@ -259,6 +282,9 @@ async def api_translate_run_stream(
                 api_key=api_key,
                 model=payload.model,
                 trait_catalog=payload.traitCatalog,
+                batch_size=payload.batchSize,
+                batch_delay_ms=payload.batchDelayMs,
+                style_rule=payload.styleRule,
                 start_index=payload.startIndex,
                 existing_translated=payload.existingTranslated,
                 is_disconnected=request.is_disconnected,
@@ -299,6 +325,7 @@ async def api_retranslate_paragraph(
             prev_context=payload.prevContext,
             next_source_hint=payload.nextSourceHint,
             instruction=payload.instruction,
+            style_rule=payload.styleRule,
         )
     except GeminiError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
@@ -317,6 +344,7 @@ async def api_polish(
             tightness=payload.tightness,
             mood=payload.mood,
             custom_instruction=payload.customInstruction,
+            style_rule=payload.styleRule,
             entities=payload.entities,
             api_key=api_key,
             model=payload.model,
@@ -337,6 +365,7 @@ async def api_polish_batch(
             tightness=payload.tightness,
             mood=payload.mood,
             custom_instruction=payload.customInstruction,
+            style_rule=payload.styleRule,
             entities=payload.entities,
             api_key=api_key,
             model=payload.model,
@@ -363,6 +392,7 @@ async def api_retranslate_batch(
             prev_context=payload.prevContext,
             next_source_hint=payload.nextSourceHint,
             instruction=payload.instruction,
+            style_rule=payload.styleRule,
         )
     except GeminiError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

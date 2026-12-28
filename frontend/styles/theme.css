@@ -2880,6 +2880,21 @@ mark.search-hit {
   flex-direction: column;
 }
 
+.novel-reader-body > .novel-p {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
+
+.para-grid-body > .para-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
+.has-active-search .para-grid-body > .para-row,
+.has-active-search .novel-reader-body > .novel-p {
+  content-visibility: visible;
+}
+
 .para-row {
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr);
@@ -5142,6 +5157,186 @@ code {
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-alt);
+}
+
+/* ===== Reading Typography Preferences & 3-Tab Settings Modal (?v=25) ===== */
+:root {
+  --novel-font-size: 0.96rem;
+  --reader-font-size: 1.08rem;
+  --novel-line-height: 1.9;
+  --novel-font-family: var(--font-sans);
+}
+
+:root[data-font-size="sm"] {
+  --novel-font-size: 0.88rem;
+  --reader-font-size: 0.98rem;
+}
+
+:root[data-font-size="md"] {
+  --novel-font-size: 0.96rem;
+  --reader-font-size: 1.08rem;
+}
+
+:root[data-font-size="lg"] {
+  --novel-font-size: 1.08rem;
+  --reader-font-size: 1.2rem;
+}
+
+:root[data-font-size="xl"] {
+  --novel-font-size: 1.22rem;
+  --reader-font-size: 1.34rem;
+}
+
+:root[data-line-spacing="normal"] {
+  --novel-line-height: 1.62;
+}
+
+:root[data-line-spacing="relaxed"] {
+  --novel-line-height: 1.9;
+}
+
+:root[data-line-spacing="airy"] {
+  --novel-line-height: 2.25;
+}
+
+:root[data-novel-font="serif"] {
+  --novel-font-family: Georgia, "Noto Serif Thai", "TH Sarabun New", "Sarabun", serif;
+}
+
+.para-text,
+.para-textarea,
+.source-textarea {
+  font-size: var(--novel-font-size);
+  line-height: var(--novel-line-height);
+  font-family: var(--novel-font-family);
+}
+
+.novel-reader-body {
+  font-size: var(--reader-font-size);
+  line-height: var(--novel-line-height);
+  font-family: var(--novel-font-family);
+}
+
+.settings-dialog-wide {
+  width: min(620px, calc(100vw - 24px));
+  max-width: 620px;
+}
+
+.settings-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+
+.settings-tab-btn {
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+  white-space: nowrap;
+}
+
+.settings-tab-btn:hover {
+  color: var(--text);
+}
+
+.settings-tab-btn.active {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: min(66vh, 560px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.seg-group {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.seg-btn {
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.seg-btn:hover {
+  color: var(--text);
+}
+
+.seg-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.settings-font-preview {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border);
+  background: var(--bg);
+}
+
+.danger-zone-box {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
+  background: color-mix(in srgb, var(--danger-soft) 55%, transparent);
+}
+
+.shortcut-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.shortcut-grid kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+}
+
+@media (max-width: 560px) {
+  .settings-tabs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .shortcut-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .tag-commit-row.is-compact {

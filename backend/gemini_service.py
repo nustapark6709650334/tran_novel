@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -11,6 +12,27 @@ DEFAULT_MODEL = "gemini-2.5-flash"
 PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
 LATIN_WORD_RE = re.compile(r"\b[A-Za-z]{2,}\b")
 JP_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9faf]+")
+
+_http_client: httpx.AsyncClient | None = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Return a shared keep-alive httpx.AsyncClient for Gemini API calls."""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=90.0,
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+        )
+    return _http_client
+
+
+async def close_http_client() -> None:
+    """Close the shared httpx.AsyncClient cleanly on app shutdown."""
+    global _http_client
+    if _http_client is not None and not _http_client.is_closed:
+        await _http_client.aclose()
+    _http_client = None
 
 
 class GeminiError(Exception):
@@ -43,12 +65,33 @@ def split_paragraphs(text: str) -> list[str]:
 
 
 def _extract_json_block(raw_text: str) -> Any:
-    """Safely parse JSON from Gemini response, stripping code fences if present."""
+    """Safely parse JSON from Gemini response, handling fences or surrounding prose."""
     cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError as first_exc:
+        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned)
+        if fence_match:
+            try:
+                return json.loads(fence_match.group(1).strip())
+            except json.JSONDecodeError:
+                pass
+        first_obj = cleaned.find("{")
+        first_arr = cleaned.find("[")
+        candidates: list[tuple[int, str, str]] = []
+        if first_obj != -1:
+            candidates.append((first_obj, "{", "}"))
+        if first_arr != -1:
+            candidates.append((first_arr, "[", "]"))
+        candidates.sort(key=lambda item: item[0])
+        for start_idx, _open_ch, close_ch in candidates:
+            end_idx = cleaned.rfind(close_ch)
+            if end_idx > start_idx:
+                try:
+                    return json.loads(cleaned[start_idx : end_idx + 1])
+                except json.JSONDecodeError:
+                    pass
+        raise first_exc
 
 
 def _build_char_lookup(entities: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
@@ -139,8 +182,9 @@ def _filter_entities_for_batch(
         target = str(ent.get("target", "")).strip()
         aliases_raw = str(ent.get("aliases", "")).strip()
         terms = [t for t in [source] + ([a.strip() for a in aliases_raw.split(",") if a.strip()] if aliases_raw else []) if t]
-        name_keys = {t.lower() for t in terms + ([target] if target else [])}
-        if (name_keys & active_names) or any(_text_contains_term(low, t) for t in terms):
+        check_terms = terms + ([target] if target else [])
+        name_keys = {t.lower() for t in check_terms}
+        if (name_keys & active_names) or any(_text_contains_term(low, t) for t in check_terms):
             matched.append(ent)
     return matched
 
@@ -408,47 +452,88 @@ def _is_word_char(ch: str) -> bool:
     return bool(re.match(r"[A-Za-z0-9_]", ch))
 
 
-def apply_regex_guard(
-    text: str, entities: list[dict[str, Any]] | None = None
-) -> dict[str, Any]:
-    """Replace leaked source terms/aliases with locked Thai targets and report leaks."""
-    entities = entities or []
-    rules: list[dict[str, Any]] = []
-    for ent in entities:
+def _build_guard_matcher(entities: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Precompile a single-pass regex matcher to avoid cascading replacements and repeated compiles."""
+    raw_rules: list[tuple[str, str, bool]] = []
+    valid_entity_count = 0
+    for ent in entities or []:
         target = str(ent.get("target", "")).strip()
         source = str(ent.get("source", "")).strip()
         if not target or not source:
             continue
+        valid_entity_count += 1
         case_sensitive = bool(ent.get("caseSensitive", False))
         terms = [source]
         aliases_raw = str(ent.get("aliases", "")).strip()
         if aliases_raw:
             terms.extend(t.strip() for t in aliases_raw.split(",") if t.strip())
         for term in terms:
-            rules.append(
-                {
-                    "term": term,
-                    "target": target,
-                    "case_sensitive": case_sensitive,
-                }
-            )
+            raw_rules.append((term, target, case_sensitive))
 
-    # Longest match first to avoid partial collisions (e.g. "Arthur Pendragon" before "Arthur")
-    rules.sort(key=lambda r: len(r["term"]), reverse=True)
+    # Longest match first so longer phrases win before shorter substrings
+    raw_rules.sort(key=lambda r: len(r[0]), reverse=True)
 
-    output = text
-    replaced_count = 0
-    for rule in rules:
-        term = rule["term"]
-        target = rule["target"]
-        flags = 0 if rule["case_sensitive"] else re.IGNORECASE
-        escaped = re.escape(term)
-        if _is_word_char(term[0]) and _is_word_char(term[-1]):
-            pattern = re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", flags)
+    exact_map: dict[str, str] = {}
+    lower_map: dict[str, str] = {}
+    seen_patterns: set[tuple[str, bool, bool]] = set()
+    patterns: list[str] = []
+
+    for term, target, case_sensitive in raw_rules:
+        low = term.lower()
+        if case_sensitive:
+            if term not in exact_map:
+                exact_map[term] = target
         else:
-            pattern = re.compile(escaped, flags)
-        output, count = pattern.subn(lambda _m, t=target: t, output)
-        replaced_count += count
+            if low not in lower_map:
+                lower_map[low] = target
+
+        start_word = _is_word_char(term[0])
+        end_word = _is_word_char(term[-1])
+        pat_key = (low, start_word, end_word)
+        if pat_key in seen_patterns:
+            continue
+        seen_patterns.add(pat_key)
+        escaped = re.escape(term)
+        prefix = r"(?<![A-Za-z0-9_])" if start_word else ""
+        suffix = r"(?![A-Za-z0-9_])" if end_word else ""
+        patterns.append(f"{prefix}{escaped}{suffix}")
+
+    compiled_re = re.compile("|".join(patterns), re.IGNORECASE) if patterns else None
+    return {
+        "regex": compiled_re,
+        "exact_map": exact_map,
+        "lower_map": lower_map,
+        "locked_count": valid_entity_count,
+    }
+
+
+def apply_regex_guard(
+    text: str,
+    entities: list[dict[str, Any]] | None = None,
+    matcher: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Replace leaked source terms/aliases with locked Thai targets in a single pass and report leaks."""
+    m = matcher if matcher is not None else _build_guard_matcher(entities)
+    compiled_re = m["regex"]
+    exact_map = m["exact_map"]
+    lower_map = m["lower_map"]
+
+    replaced_count = 0
+    if compiled_re is not None and text:
+        def _repl(match: re.Match[str]) -> str:
+            nonlocal replaced_count
+            tok = match.group(0)
+            replacement = exact_map.get(tok)
+            if replacement is None:
+                replacement = lower_map.get(tok.lower())
+            if replacement is not None:
+                replaced_count += 1
+                return replacement
+            return tok
+
+        output = compiled_re.sub(_repl, text)
+    else:
+        output = text
 
     latin_leaks = sorted(set(LATIN_WORD_RE.findall(output)))
     jp_leaks = sorted(set(JP_CHAR_RE.findall(output)))
@@ -457,7 +542,7 @@ def apply_regex_guard(
         "replaced_count": replaced_count,
         "latin_leaks": latin_leaks[:10],
         "jp_leaks": jp_leaks[:10],
-        "locked_count": len(entities),
+        "locked_count": m["locked_count"],
     }
 
 
@@ -509,15 +594,16 @@ async def call_gemini(
         payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": api_key,
-                },
-                json=payload,
-            )
+        client = _get_http_client()
+        response = await client.post(
+            url,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+            json=payload,
+            timeout=timeout,
+        )
     except httpx.TimeoutException as exc:
         raise GeminiError(504, f"เชื่อมต่อ Gemini API เกินเวลา ({int(timeout)} วิ) กรุณาลองใหม่อีกครั้ง") from exc
     except httpx.RequestError as exc:
@@ -649,6 +735,74 @@ def _sanitize_scan_output(
     return clean_entities, clean_dialogues, summary
 
 
+def _is_incomplete_char(ent: dict[str, Any]) -> bool:
+    if str(ent.get("categoryId", "")).strip() != "char":
+        return False
+    gender = str(ent.get("gender", "")).strip()
+    style = str(ent.get("defaultStyle", "")).strip()
+    return (not gender or gender == "ไม่ระบุ") or (not style)
+
+
+def _format_scan_known_entities(known_entities: list[dict[str, Any]]) -> tuple[str, str]:
+    complete_lines: list[str] = []
+    incomplete_lines: list[str] = []
+    for ent in known_entities or []:
+        if not isinstance(ent, dict):
+            continue
+        source = str(ent.get("source", "")).strip()
+        target = str(ent.get("target", "")).strip()
+        if not source or not target:
+            continue
+        if _is_incomplete_char(ent):
+            missing: list[str] = []
+            gender = str(ent.get("gender", "")).strip()
+            if not gender or gender == "ไม่ระบุ":
+                missing.append("เพศ")
+            if not str(ent.get("defaultStyle", "")).strip():
+                missing.append("แก่นนิสัย")
+            incomplete_lines.append(f"- {source} => {target} (ยังขาด: {', '.join(missing)})")
+        else:
+            complete_lines.append(f"- {source} => {target}")
+    complete_block = "\n".join(complete_lines) if complete_lines else "(ยังไม่มี)"
+    incomplete_block = "\n".join(incomplete_lines) if incomplete_lines else ""
+    return complete_block, incomplete_block
+
+
+def _merge_missing_char_fields(existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    changed = False
+    cur_g = str(existing.get("gender", "")).strip()
+    inc_g = str(incoming.get("gender", "")).strip()
+    if (not cur_g or cur_g == "ไม่ระบุ") and inc_g and inc_g != "ไม่ระบุ":
+        existing["gender"] = inc_g
+        changed = True
+    for field in ("defaultStyle", "defaultSelfPronoun", "defaultParticle", "preferences", "note"):
+        if not str(existing.get(field, "")).strip() and str(incoming.get(field, "")).strip():
+            existing[field] = str(incoming.get(field, "")).strip()
+            changed = True
+    return changed
+
+
+def _format_scan_trait_catalog(
+    trait_catalog: list[dict[str, Any]] | None = None,
+) -> str:
+    lines: list[str] = []
+    for item in trait_catalog or []:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label", "")).strip()
+        if not label:
+            continue
+        desc = str(item.get("desc", "")).strip()
+        lines.append(f"- {label}: {desc}" if desc else f"- {label}")
+    if not lines:
+        return ""
+    return (
+        "\nคลังแม่สีนิสัยมาตรฐาน (เลือกผสมคำเดี่ยว +/- จากคลังนี้ก่อนสร้างคำใหม่):\n"
+        + "\n".join(lines)
+        + "\n"
+    )
+
+
 async def _scan_paragraphs_batch(
     batch_items: list[tuple[int, str]],
     language: str,
@@ -656,30 +810,63 @@ async def _scan_paragraphs_batch(
     api_key: str,
     chosen_model: str,
     tag_categories: list[dict[str, Any]] | None = None,
+    neighbor_context: str = "",
+    trait_catalog: list[dict[str, Any]] | None = None,
+    base_complete_block: str | None = None,
+    session_complete_lines: list[str] | None = None,
+    incomplete_block_override: str | None = None,
 ) -> dict[str, Any]:
     valid_cat_ids, cat_choices, cat_rules_block = _format_scan_categories(tag_categories)
+    trait_catalog_block = _format_scan_trait_catalog(trait_catalog)
+    if base_complete_block is None:
+        complete_block, computed_incomplete = _format_scan_known_entities(known_entities)
+        incomplete_block = computed_incomplete if incomplete_block_override is None else incomplete_block_override
+    else:
+        complete_block = base_complete_block
+        if incomplete_block_override is None:
+            _, incomplete_block = _format_scan_known_entities(known_entities)
+        else:
+            incomplete_block = incomplete_block_override
+    session_complete_section = (
+        "\nคำเฉพาะที่เพิ่งสแกนพบเพิ่มเติมในตอนนี้ (ห้ามส่งซ้ำ):\n"
+        + "\n".join(session_complete_lines)
+        + "\n"
+        if session_complete_lines
+        else ""
+    )
+    incomplete_section = (
+        f"\nตัวละครที่มีชื่อแล้วแต่ข้อมูลยังไม่ครบ (ห้ามเดาเอง! แต่ถ้าย่อหน้าชุดนี้มีบทพูด/การกระทำที่เผยเพศหรือแก่นนิสัยชัดเจน ให้ส่งชื่อ source เดิมกลับมาใน entities เพื่อเติมเฉพาะช่องที่ยังขาดได้):\n{incomplete_block}\n"
+        if incomplete_block
+        else ""
+    )
+    neighbor_section = (
+        f"\nบริบทย่อหน้าข้างเคียง (ใช้อ่านประกอบเพื่อระบุผู้พูด/เพศ/นิสัยให้แม่นขึ้นเท่านั้น ห้ามสกัดคำเฉพาะหรือบทพูดจากส่วนบริบทนี้):\n{neighbor_context}\n"
+        if neighbor_context
+        else ""
+    )
     system_instruction = (
         "You are an expert literary translator preparing a glossary and dialogue sheet "
         "for translating an English or Japanese novel into natural Thai. "
+        "Never guess a character's gender or personality when the text does not clearly show it. "
         "Return ONLY valid JSON matching the exact schema requested."
     )
     numbered_text = "\n\n".join(f"[ย่อหน้า ¶{idx + 1}]\n{text}" for idx, text in batch_items)
     prompt = f"""วิเคราะห์ย่อหน้าต้นฉบับนิยายต่อไปนี้ (ภาษาต้นทาง: {language}) เพื่อสกัดคำเฉพาะที่ควรล็อกคำแปล และบทสนทนาที่ต้องคุมสรรพนาม/หางเสียง
-{cat_rules_block}
-ตารางคำเฉพาะที่มีอยู่แล้ว (ห้ามส่งคำเดิมซ้ำใน entities แต่ยังให้ใช้ชื่อเหล่านี้เป็น speaker/listener ใน dialogues ได้ตามปกติ):
-{_format_entities_block(known_entities)}
+{cat_rules_block}{trait_catalog_block}
+กฎเหล็กเรื่องการสกัดนิสัยตัวละคร (No-Guess Rule):
+- หากตัวละครเพิ่งถูกเอ่ยชื่อและยังไม่มีบทพูดหรือการกระทำที่บ่งบอกนิสัย/เพศชัดเจน ให้ใส่ "gender": "ไม่ระบุ" และ "defaultStyle": "" ไว้ก่อน **ห้ามเดาเอง**
 
 ส่งออกเป็น JSON รูปแบบนี้เท่านั้น:
 {{
   "entities": [
     {{
-      "source": "คำต้นฉบับใหม่ที่ยังไม่เคยมีในตาราง เช่น Eldora",
+      "source": "คำต้นฉบับใหม่ (หรือชื่อตัวละครที่ข้อมูลยังไม่ครบและเพิ่งเผยข้อมูลในชุดนี้)",
       "target": "คำแปล/ทับศัพท์ไทยคงที่ เช่น เอลโดร่า",
       "categoryId": "{cat_choices}",
-      "gender": "หญิง | ชาย | ไม่ระบุ (เฉพาะหมวด char)",
+      "gender": "หญิง | ชาย | ไม่ระบุ (เฉพาะหมวด char · ไม่ชัดให้ใส่ ไม่ระบุ)",
       "defaultSelfPronoun": "คำแทนตัวเองประจำตัวตามนิสัย (เฉพาะหมวด char · เว้นว่างได้ถ้าไม่ชัด)",
       "defaultParticle": "หางเสียงประจำตัว (เฉพาะหมวด char · เว้นว่างได้ถ้าไม่ชัด)",
-      "defaultStyle": "แก่นนิสัย 2-4 คำเดี่ยวแบบมีเครื่องหมาย +/- (เฉพาะหมวด char เช่น +สุขุม +อบอุ่น -พูดหยาบ)",
+      "defaultStyle": "แก่นนิสัย 2-4 คำเดี่ยวแบบมีเครื่องหมาย +/- (เฉพาะหมวด char เช่น +สุขุม +อบอุ่น -พูดหยาบ · ไม่ชัดให้เว้นว่าง)",
       "preferences": "รสนิยมต่อคนอื่นแบบมีเครื่องหมาย +/- (เฉพาะหมวด char · เว้นว่างได้ถ้าไม่ชัด)",
       "note": "บริบท/โทนการแปล เช่น เมืองหลวง ขุนนางเยอะ ใช้ภาษาหรูหรา"
     }}
@@ -700,6 +887,9 @@ async def _scan_paragraphs_batch(
   "summary": "สรุปสั้นๆ ภาษาไทย 1 บรรทัดว่าพบอะไรบ้าง"
 }}
 
+คำเฉพาะที่มีข้อมูลครบอยู่แล้วในคลังเรื่อง (ห้ามส่งคำเดิมซ้ำใน entities แต่ใช้เป็น speaker/listener ใน dialogues ได้):
+{complete_block}
+{session_complete_section}{incomplete_section}{neighbor_section}
 ย่อหน้าที่จะวิเคราะห์:
 {numbered_text}"""
 
@@ -733,7 +923,9 @@ async def scan_chapter_stream(
     para_indices: list[int] | None = None,
     start_offset: int = 0,
     batch_size: int = 12,
+    batch_delay_ms: int = 0,
     tag_categories: list[dict[str, Any]] | None = None,
+    trait_catalog: list[dict[str, Any]] | None = None,
     is_disconnected: Any | None = None,
 ):
     paras = split_paragraphs(source_text)
@@ -747,7 +939,7 @@ async def scan_chapter_stream(
         target_indices = sorted(valid_set)
         if not target_indices:
             raise GeminiError(400, "ไม่พบย่อหน้าที่เลือกสำหรับสแกน")
-        safe_batch = 10
+        safe_batch = max(1, min(int(batch_size or 10), 25))
     else:
         target_indices = list(range(len(paras)))
         safe_batch = max(1, int(batch_size or 12))
@@ -757,13 +949,28 @@ async def scan_chapter_stream(
     safe_offset = max(0, min(int(start_offset or 0), total_target))
     total_batches = (total_target + safe_batch - 1) // safe_batch
 
-    working_entities: list[dict[str, Any]] = list(existing_entities or [])
-    known_lower = {
+    working_entities: list[dict[str, Any]] = [
+        dict(e) for e in (existing_entities or []) if isinstance(e, dict)
+    ]
+    known_map: dict[str, dict[str, Any]] = {}
+    for e in working_entities:
+        src_key = str(e.get("source", "")).strip().lower()
+        if src_key and src_key not in known_map:
+            known_map[src_key] = e
+
+    # Snapshot chapter-baseline complete entities once so the prompt prefix stays
+    # byte-for-byte identical across all batches 1..N (Gemini implicit prefix caching).
+    base_complete_block, _ = _format_scan_known_entities(working_entities)
+    baseline_complete_keys: set[str] = {
         str(e.get("source", "")).strip().lower()
         for e in working_entities
-        if isinstance(e, dict) and str(e.get("source", "")).strip()
+        if str(e.get("source", "")).strip()
+        and str(e.get("target", "")).strip()
+        and not _is_incomplete_char(e)
     }
+
     total_added_ents = 0
+    total_enriched_ents = 0
     total_added_dlgs = 0
 
     yield {
@@ -775,10 +982,34 @@ async def scan_chapter_stream(
     }
 
     for offset in range(safe_offset, total_target, safe_batch):
+        if offset > safe_offset and batch_delay_ms > 0:
+            await asyncio.sleep(min(int(batch_delay_ms), 5000) / 1000.0)
         if is_disconnected and await is_disconnected():
             return
         chunk_indices = target_indices[offset : offset + safe_batch]
         batch_num = (offset // safe_batch) + 1
+
+        neighbor_context = ""
+        if len(chunk_indices) <= 3:
+            chunk_set = set(chunk_indices)
+            ctx_parts: list[str] = []
+            prev_i = chunk_indices[0] - 1
+            next_i = chunk_indices[-1] + 1
+            if prev_i >= 0 and prev_i not in chunk_set:
+                ctx_parts.append(f"[บริบทก่อนหน้า ¶{prev_i + 1}]\n{paras[prev_i][:450]}")
+            if next_i < len(paras) and next_i not in chunk_set:
+                ctx_parts.append(f"[บริบทถัดไป ¶{next_i + 1}]\n{paras[next_i][:450]}")
+            neighbor_context = "\n\n".join(ctx_parts)
+
+        session_complete_lines: list[str] = []
+        for e in working_entities:
+            src = str(e.get("source", "")).strip()
+            tgt = str(e.get("target", "")).strip()
+            if not src or not tgt or _is_incomplete_char(e):
+                continue
+            if src.lower() not in baseline_complete_keys:
+                session_complete_lines.append(f"- {src} => {tgt}")
+        _, cur_incomplete_block = _format_scan_known_entities(working_entities)
 
         yield {
             "type": "batch_start",
@@ -799,6 +1030,11 @@ async def scan_chapter_stream(
                 api_key=api_key,
                 chosen_model=chosen_model,
                 tag_categories=tag_categories,
+                neighbor_context=neighbor_context,
+                trait_catalog=trait_catalog,
+                base_complete_block=base_complete_block,
+                session_complete_lines=session_complete_lines,
+                incomplete_block_override=cur_incomplete_block,
             )
         except GeminiError as exc:
             yield {
@@ -814,15 +1050,21 @@ async def scan_chapter_stream(
             return
 
         new_ents: list[dict[str, Any]] = []
+        enriched_ents: list[dict[str, Any]] = []
         for ent in batch_res["entities"]:
             key = ent["source"].strip().lower()
-            if not key or key in known_lower:
+            if not key:
                 continue
-            known_lower.add(key)
-            new_ents.append(ent)
-            working_entities.append(ent)
+            if key not in known_map:
+                known_map[key] = dict(ent)
+                working_entities.append(known_map[key])
+                new_ents.append(ent)
+            elif _is_incomplete_char(known_map[key]):
+                if _merge_missing_char_fields(known_map[key], ent):
+                    enriched_ents.append(ent)
 
         total_added_ents += len(new_ents)
+        total_enriched_ents += len(enriched_ents)
         total_added_dlgs += len(batch_res["dialogues"])
 
         yield {
@@ -833,6 +1075,7 @@ async def scan_chapter_stream(
             "toPara": chunk_indices[-1],
             "paraIndices": chunk_indices,
             "entities": new_ents,
+            "enrichedEntities": enriched_ents,
             "dialogues": batch_res["dialogues"],
             "summary": batch_res["summary"],
             "completedCount": offset + len(chunk_indices),
@@ -843,6 +1086,7 @@ async def scan_chapter_stream(
         "type": "complete",
         "totalTarget": total_target,
         "addedEntities": total_added_ents,
+        "enrichedCount": total_enriched_ents,
         "addedDialogues": total_added_dlgs,
         "model": chosen_model,
     }
@@ -855,6 +1099,7 @@ async def scan_entities_and_dialogues(
     api_key: str,
     model: str | None = None,
     tag_categories: list[dict[str, Any]] | None = None,
+    trait_catalog: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     paras = split_paragraphs(source_text)
     if not paras:
@@ -863,15 +1108,23 @@ async def scan_entities_and_dialogues(
     chosen_model = resolve_model(model)
     truncated = len(source_text) > 65000
     valid_cat_ids, cat_choices, cat_rules_block = _format_scan_categories(tag_categories)
+    trait_catalog_block = _format_scan_trait_catalog(trait_catalog)
+    complete_block, incomplete_block = _format_scan_known_entities(existing_entities)
+    incomplete_section = (
+        f"\nตัวละครที่มีชื่อแล้วแต่ข้อมูลยังไม่ครบ (ห้ามเดาเอง แต่ถ้าต้นฉบับนี้เผยเพศหรือแก่นนิสัยชัดเจน ให้ส่งชื่อ source เดิมกลับมาใน entities เพื่อเติมเฉพาะช่องที่ยังขาดได้):\n{incomplete_block}\n"
+        if incomplete_block
+        else ""
+    )
     system_instruction = (
         "You are an expert literary translator preparing a glossary and dialogue sheet "
         "for translating an English or Japanese novel into natural Thai. "
+        "Never guess a character's gender or personality when the text does not clearly show it. "
         "Return ONLY valid JSON matching the exact schema requested."
     )
     prompt = f"""วิเคราะห์ต้นฉบับนิยายต่อไปนี้ (ภาษาต้นทาง: {language}) เพื่อสกัดคำเฉพาะที่ควรล็อกคำแปล และบทสนทนาที่ต้องคุมสรรพนาม/หางเสียง
-{cat_rules_block}
-ตารางคำเฉพาะที่มีอยู่แล้ว (อย่าสร้างซ้ำ):
-{_format_entities_block(existing_entities)}
+{cat_rules_block}{trait_catalog_block}
+กฎเหล็กเรื่องการสกัดนิสัยตัวละคร (No-Guess Rule):
+- หากตัวละครเพิ่งถูกเอ่ยชื่อและยังไม่มีบทพูดหรือการกระทำที่บ่งบอกนิสัย/เพศชัดเจน ให้ใส่ "gender": "ไม่ระบุ" และ "defaultStyle": "" ไว้ก่อน **ห้ามเดาเอง**
 
 ส่งออกเป็น JSON รูปแบบนี้เท่านั้น:
 {{
@@ -904,6 +1157,9 @@ async def scan_entities_and_dialogues(
   "summary": "สรุปสั้นๆ ภาษาไทย 1 บรรทัดว่าพบอะไรบ้าง"
 }}
 
+คำเฉพาะที่มีข้อมูลครบแล้ว (ห้ามสร้างซ้ำ):
+{complete_block}
+{incomplete_section}
 ต้นฉบับ:
 {source_text[:65000]}"""
 
@@ -956,6 +1212,7 @@ async def _translate_batch(
     api_key: str,
     chosen_model: str,
     trait_catalog: list[dict[str, Any]] | None = None,
+    style_rule: str = "",
 ) -> list[str]:
     batch_text = "\n\n".join(batch)
     batch_dialogues = _filter_dialogues_for_batch(batch_text, dialogues, entities)
@@ -968,6 +1225,11 @@ async def _translate_batch(
         if used_traits_block
         else ""
     )
+    style_section = (
+        f"\nกฎสำนวนประจำตัวนักแปล (ยึดถือตลอดการแปล):\n{style_rule.strip()}\n"
+        if (style_rule or "").strip()
+        else ""
+    )
     context_block = (
         "\n\n".join(prev_context)
         if prev_context
@@ -976,7 +1238,7 @@ async def _translate_batch(
     numbered_batch = json.dumps(batch, ensure_ascii=False, indent=2)
 
     prompt = f"""ภาษาต้นทาง: {language}
-
+{style_section}
 ตารางคำเฉพาะบังคับ (Glossary):
 {entities_block}
 
@@ -1028,6 +1290,7 @@ async def translate_chapter(
     api_key: str,
     model: str | None = None,
     trait_catalog: list[dict[str, Any]] | None = None,
+    style_rule: str = "",
 ) -> dict[str, Any]:
     paras = split_paragraphs(source_text)
     if not paras:
@@ -1050,6 +1313,7 @@ async def translate_chapter(
             api_key=api_key,
             chosen_model=chosen_model,
             trait_catalog=trait_catalog,
+            style_rule=style_rule,
         )
         translated_all.extend(batch_out)
 
@@ -1074,6 +1338,8 @@ async def translate_chapter_stream(
     model: str | None = None,
     trait_catalog: list[dict[str, Any]] | None = None,
     batch_size: int = 10,
+    batch_delay_ms: int = 0,
+    style_rule: str = "",
     start_index: int = 0,
     existing_translated: list[str] | None = None,
     is_disconnected: Any | None = None,
@@ -1086,6 +1352,7 @@ async def translate_chapter_stream(
     safe_batch_size = max(1, int(batch_size or 10))
     total_paras = len(paras)
     start_idx = max(0, min(int(start_index or 0), total_paras))
+    guard_matcher = _build_guard_matcher(entities)
 
     translated_all: list[str] = [str(x).strip() for x in (existing_translated or [])[:start_idx]]
     while len(translated_all) < start_idx:
@@ -1102,6 +1369,8 @@ async def translate_chapter_stream(
     }
 
     for start in range(start_idx, total_paras, safe_batch_size):
+        if start > start_idx and batch_delay_ms > 0:
+            await asyncio.sleep(min(int(batch_delay_ms), 5000) / 1000.0)
         if is_disconnected and await is_disconnected():
             return
         end = min(start + safe_batch_size, total_paras)
@@ -1130,6 +1399,7 @@ async def translate_chapter_stream(
                 api_key=api_key,
                 chosen_model=chosen_model,
                 trait_catalog=trait_catalog,
+                style_rule=style_rule,
             )
         except GeminiError as exc:
             yield {
@@ -1143,7 +1413,7 @@ async def translate_chapter_stream(
             }
             return
 
-        guarded_batch = [apply_regex_guard(p, entities)["text"] for p in batch_out]
+        guarded_batch = [apply_regex_guard(p, matcher=guard_matcher)["text"] for p in batch_out]
         translated_all.extend(guarded_batch)
 
         yield {
@@ -1158,7 +1428,7 @@ async def translate_chapter_stream(
         }
 
     combined = "\n\n".join(translated_all)
-    guard = apply_regex_guard(combined, entities)
+    guard = apply_regex_guard(combined, matcher=guard_matcher)
     report = _build_regex_report(guard, chosen_model, total_paras)
 
     yield {
@@ -1182,6 +1452,7 @@ async def retranslate_single_paragraph(
     prev_context: list[str] | None = None,
     next_source_hint: str = "",
     instruction: str = "",
+    style_rule: str = "",
 ) -> dict[str, Any]:
     clean_source = (source_para or "").strip()
     if not clean_source:
@@ -1196,6 +1467,11 @@ async def retranslate_single_paragraph(
     traits_section = (
         f"\nพจนานุกรมแม่สีนิสัยที่ใช้ในย่อหน้านี้:\n{used_traits_block}\n"
         if used_traits_block
+        else ""
+    )
+    style_section = (
+        f"\nกฎสำนวนประจำตัวนักแปล (ยึดถือตลอดการแปล):\n{style_rule.strip()}\n"
+        if (style_rule or "").strip()
         else ""
     )
     prev_list = [str(p).strip() for p in (prev_context or []) if str(p).strip()][-2:]
@@ -1217,7 +1493,7 @@ async def retranslate_single_paragraph(
 
 กฎคู่สนทนาและสรรพนาม:
 {dialogues_block}
-{traits_section}
+{traits_section}{style_section}
 บริบทย่อหน้าก่อนหน้า (ใช้คุมน้ำเสียงและความต่อเนื่อง ห้ามแปลซ้ำ):
 {context_block}
 {next_section}{extra_line}
@@ -1252,11 +1528,13 @@ async def polish_paragraph(
     entities: list[dict[str, Any]],
     api_key: str,
     model: str | None = None,
+    style_rule: str = "",
 ) -> dict[str, Any]:
     if not before_text.strip():
         raise GeminiError(400, "ยังไม่มีข้อความในย่อหน้านี้สำหรับปรับจูน")
 
     chosen_model = resolve_model(model)
+    matched_entities = _filter_entities_for_batch(f"{source_para}\n{before_text}", entities, [])
     tight_desc = (
         "กระชับ ฉับไว ตัดคำฟุ่มเฟือย"
         if tightness < 40
@@ -1272,6 +1550,11 @@ async def polish_paragraph(
         else "เป็นกลางตรงตามต้นฉบับ"
     )
     custom_line = custom_instruction.strip() or "เกลาให้เป็นภาษาไทยที่อ่านลื่น ไม่ติดกลิ่นแปล"
+    style_section = (
+        f"\nกฎสำนวนประจำตัวนักแปล:\n{style_rule.strip()}\n"
+        if (style_rule or "").strip()
+        else ""
+    )
 
     system_instruction = (
         "คุณคือบรรณาธิการนิยายภาษาไทยมืออาชีพ หน้าที่ของคุณคือเกลาสำนวนเฉพาะย่อหน้าที่กำหนด "
@@ -1279,8 +1562,8 @@ async def polish_paragraph(
         "ตอบเฉพาะข้อความภาษาไทยที่เกลาแล้วเท่านั้น ไม่ต้องมีคำอธิบายหรือเครื่องหมายคำพูดครอบทั้งย่อหน้า"
     )
     prompt = f"""ตารางคำเฉพาะบังคับ (ห้ามเปลี่ยนชื่อ):
-{_format_entities_block(entities)}
-
+{_format_entities_block(matched_entities)}
+{style_section}
 ต้นฉบับอ้างอิง:
 {source_para.strip() or "(ไม่มีต้นฉบับ)"}
 
@@ -1318,6 +1601,7 @@ async def polish_paragraphs_batch(
     entities: list[dict[str, Any]],
     api_key: str,
     model: str | None = None,
+    style_rule: str = "",
 ) -> dict[str, Any]:
     clean_items = [
         {
@@ -1367,9 +1651,14 @@ async def polish_paragraphs_batch(
         "และทำให้จังหวะภาษาระหว่างย่อหน้าต่อเนื่องลื่นไหล "
         "ตอบกลับเป็น JSON array ของ string เท่านั้น ห้ามมีคำอธิบายเพิ่มเติม"
     )
+    style_section = (
+        f"\nกฎสำนวนประจำตัวนักแปล:\n{style_rule.strip()}\n"
+        if (style_rule or "").strip()
+        else ""
+    )
     prompt = f"""ตารางคำเฉพาะบังคับ (ห้ามเปลี่ยนชื่อ):
 {_format_entities_block(matched_entities)}
-
+{style_section}
 แนวทางการปรับจูน:
 - ความกระชับ ({tightness}%): {tight_desc}
 - น้ำเสียง/อารมณ์ ({mood}%): {mood_desc}
@@ -1403,9 +1692,10 @@ async def polish_paragraphs_batch(
         tail = " ".join(outputs[len(clean_items) - 1 :])
         outputs = outputs[: len(clean_items) - 1] + [tail]
 
+    guard_matcher = _build_guard_matcher(entities)
     results = []
     for it, after_raw in zip(clean_items, outputs):
-        guard = apply_regex_guard(after_raw or it["beforeText"], entities)
+        guard = apply_regex_guard(after_raw or it["beforeText"], matcher=guard_matcher)
         results.append(
             {
                 "paraIndex": it["paraIndex"],
@@ -1427,6 +1717,7 @@ async def retranslate_paragraphs_batch(
     prev_context: list[str] | None = None,
     next_source_hint: str = "",
     instruction: str = "",
+    style_rule: str = "",
 ) -> dict[str, Any]:
     clean_items = [
         {
@@ -1453,6 +1744,11 @@ async def retranslate_paragraphs_batch(
         if used_traits_block
         else ""
     )
+    style_section = (
+        f"\nกฎสำนวนประจำตัวนักแปล (ยึดถือตลอดการแปล):\n{style_rule.strip()}\n"
+        if (style_rule or "").strip()
+        else ""
+    )
     prev_list = [str(p).strip() for p in (prev_context or []) if str(p).strip()][-2:]
     context_block = "\n\n".join(prev_list) if prev_list else "(ไม่มีบริบทก่อนหน้า)"
     next_hint = (next_source_hint or "").strip()[:160]
@@ -1467,7 +1763,7 @@ async def retranslate_paragraphs_batch(
 
 กฎคู่สนทนาและสรรพนาม:
 {dialogues_block}
-{traits_section}
+{traits_section}{style_section}
 บริบทย่อหน้าก่อนหน้า (ใช้เพื่อคุมน้ำเสียงและความต่อเนื่อง ห้ามแปลซ้ำ):
 {context_block}
 {next_section}{extra_line}
@@ -1499,9 +1795,10 @@ async def retranslate_paragraphs_batch(
         tail = " ".join(outputs[len(clean_items) - 1 :])
         outputs = outputs[: len(clean_items) - 1] + [tail]
 
+    guard_matcher = _build_guard_matcher(entities)
     results = []
     for it, text_raw in zip(clean_items, outputs):
-        guard = apply_regex_guard(text_raw, entities)
+        guard = apply_regex_guard(text_raw, matcher=guard_matcher)
         results.append(
             {
                 "paraIndex": it["paraIndex"],

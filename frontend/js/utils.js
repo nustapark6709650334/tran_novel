@@ -129,7 +129,7 @@ export function formatNovelForExport(
       const inner = tok.slice(1, -1).trim();
       const looksLikeRealDialogue =
         !skipShortQuotes ||
-        inner.length >= 15 ||
+        inner.length >= 10 ||
         /\s/.test(inner) ||
         /[?!…？！]|(ค่ะ|คะ|ครับ|นะ|ล่ะ|เถอะ|สิ)$/.test(inner);
 
@@ -181,9 +181,10 @@ export function parseTraitTokens(raw) {
       if (typeof item === "string") {
         rawTokens.push(...parseTraitTokens(item));
       } else {
-        const label = String(item.label || "").trim().replace(/^[+-]\s*/, "");
+        const label = String(item.label || "").trim().replace(/^[+-~]\s*/, "");
         if (!label) continue;
-        rawTokens.push({ sign: item.sign === "-" ? "-" : "+", label });
+        const sign = item.sign === "~" ? "~" : item.sign === "-" ? "-" : "+";
+        rawTokens.push({ sign, label });
       }
     }
   } else {

@@ -32,10 +32,13 @@ import {
   validateBackupPayload,
   importFullVaultBackup,
   estimateStorageUsage,
-} from "./store.js?v=23";
-import { esc, downloadTextFile } from "./utils.js?v=23";
-import { renderBookshelfView } from "./views/bookshelf.js?v=23";
-import { renderTranslateView, closeTranslateFloatingUI } from "./views/translate.js?v=23";
+  updatePreferences,
+  clearDemoBooks,
+  resetEntireVault,
+} from "./store.js?v=27";
+import { esc, downloadTextFile } from "./utils.js?v=27";
+import { renderBookshelfView } from "./views/bookshelf.js?v=27";
+import { renderTranslateView, closeTranslateFloatingUI } from "./views/translate.js?v=27";
 
 const appShell = document.getElementById("appShell");
 const mainContent = document.getElementById("mainContent");
@@ -83,7 +86,34 @@ const backupConfirmImportBtn = document.getElementById("backupConfirmImportBtn")
 const backupStatusMsg = document.getElementById("backupStatusMsg");
 const themePresetGrid = document.getElementById("themePresetGrid");
 let pendingBackupPayload = null;
-const uiLanguageSelect = document.getElementById("uiLanguageSelect");
+const settingsTabBtns = settingsDialog ? Array.from(settingsDialog.querySelectorAll("[data-settings-tab]")) : [];
+const settingsPanelMap = {
+  appearance: document.getElementById("settingsTabAppearance"),
+  ai: document.getElementById("settingsTabAi"),
+  data: document.getElementById("settingsTabData"),
+};
+const settingsApiKeyInput = document.getElementById("settingsApiKeyInput");
+const settingsGeminiBadge = document.getElementById("settingsGeminiBadge");
+const settingsTestKeyBtn = document.getElementById("settingsTestKeyBtn");
+const settingsSaveKeyBtn = document.getElementById("settingsSaveKeyBtn");
+const settingsKeyStatus = document.getElementById("settingsKeyStatus");
+const settingsMainModelSelect = document.getElementById("settingsMainModelSelect");
+const settingsPolishModelSelect = document.getElementById("settingsPolishModelSelect");
+const settingsGlobalStyleRule = document.getElementById("settingsGlobalStyleRule");
+const settingsBatchSizeSelect = document.getElementById("settingsBatchSizeSelect");
+const settingsBatchDelaySelect = document.getElementById("settingsBatchDelaySelect");
+const settingsExportPresetSelect = document.getElementById("settingsExportPresetSelect");
+const settingsExpSplitDlg = document.getElementById("settingsExpSplitDlg");
+const settingsExpSplitAfter = document.getElementById("settingsExpSplitAfter");
+const settingsExpSkipShort = document.getElementById("settingsExpSkipShort");
+const settingsWarnSkipChk = document.getElementById("settingsWarnSkipChk");
+const clearDemoBooksBtn = document.getElementById("clearDemoBooksBtn");
+const resetVaultBtn = document.getElementById("resetVaultBtn");
+const dataActionStatus = document.getElementById("dataActionStatus");
+let activeSettingsTab = "appearance";
+let styleRuleTimer = null;
+let resetConfirmArmed = false;
+let resetConfirmTimer = null;
 const menuToggleBtn = document.getElementById("menuToggleBtn");
 const sidebarScrim = document.getElementById("sidebarScrim");
 const sidebarPinBtn = document.getElementById("sidebarPinBtn");
@@ -404,10 +434,12 @@ function renderGeminiStatus(state) {
 }
 
 function renderShell(state, meta = { reason: "state" }) {
+  const prefs = state.preferences || {};
   document.documentElement.dataset.theme = state.themePreset || "editorial";
-  if (uiLanguageSelect && uiLanguageSelect.value !== (state.uiLanguage || "th")) {
-    uiLanguageSelect.value = state.uiLanguage || "th";
-  }
+  document.documentElement.dataset.fontSize = prefs.fontSize || "md";
+  document.documentElement.dataset.lineSpacing = prefs.lineSpacing || "relaxed";
+  document.documentElement.dataset.novelFont = prefs.novelFont || "sans";
+
   if (themePresetGrid) {
     themePresetGrid.querySelectorAll("[data-theme-preset]").forEach((btn) => {
       const active = btn.dataset.themePreset === (state.themePreset || "editorial");
@@ -415,6 +447,7 @@ function renderShell(state, meta = { reason: "state" }) {
       btn.setAttribute("aria-checked", String(active));
     });
   }
+  syncSettingsControlsUI(state);
 
   appShell.classList.toggle("sidebar-pinned", Boolean(state.sidebarPinned));
   sidebarPinBtn.setAttribute("aria-pressed", String(Boolean(state.sidebarPinned)));
@@ -483,6 +516,7 @@ function renderShell(state, meta = { reason: "state" }) {
     state.modes.translate,
     state.translateState,
     state.gemini,
+    state.preferences,
     state.aiBusy,
     state.translateJob,
     state.scanJob,
@@ -499,7 +533,7 @@ function renderShell(state, meta = { reason: "state" }) {
       closeTranslateFloatingUI();
       renderBookshelfView(mainContent, state);
     } else {
-      renderTranslateView(mainContent, state);
+      renderTranslateView(mainContent, state, meta);
     }
     prevMainRefs = mainRefs;
   }
@@ -836,19 +870,299 @@ function showBackupStatus(msg, kind = "ok") {
   backupStatusMsg.textContent = msg;
 }
 
-function openSettingsWithStats() {
+function getSchemePreference() {
+  try {
+    const saved = localStorage.getItem("color-scheme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {}
+  return "system";
+}
+
+function setSettingsTab(tab) {
+  activeSettingsTab = settingsPanelMap[tab] ? tab : "appearance";
+  settingsTabBtns.forEach((btn) => {
+    const isAct = btn.dataset.settingsTab === activeSettingsTab;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-selected", String(isAct));
+  });
+  Object.entries(settingsPanelMap).forEach(([k, el]) => {
+    if (el) el.hidden = k !== activeSettingsTab;
+  });
+  if (activeSettingsTab === "data") refreshStorageStats();
+}
+
+function syncSettingsControlsUI(s = getState()) {
+  if (!settingsDialog) return;
+  const prefs = s.preferences || {};
+  const schemePref = getSchemePreference();
+  settingsDialog.querySelectorAll("[data-color-mode]").forEach((b) => {
+    const act = b.dataset.colorMode === schemePref;
+    b.classList.toggle("active", act);
+    b.setAttribute("aria-checked", String(act));
+  });
+  settingsDialog.querySelectorAll("[data-pref-fontsize]").forEach((b) => {
+    const act = b.dataset.prefFontsize === (prefs.fontSize || "md");
+    b.classList.toggle("active", act);
+    b.setAttribute("aria-checked", String(act));
+  });
+  settingsDialog.querySelectorAll("[data-pref-spacing]").forEach((b) => {
+    const act = b.dataset.prefSpacing === (prefs.lineSpacing || "relaxed");
+    b.classList.toggle("active", act);
+    b.setAttribute("aria-checked", String(act));
+  });
+  settingsDialog.querySelectorAll("[data-pref-font]").forEach((b) => {
+    const act = b.dataset.prefFont === (prefs.novelFont || "sans");
+    b.classList.toggle("active", act);
+    b.setAttribute("aria-checked", String(act));
+  });
+  if (settingsGeminiBadge) {
+    const ready = isGeminiReady(s);
+    settingsGeminiBadge.textContent = ready ? "🟢 พร้อมใช้งาน" : "🧪 Demo Mode";
+    settingsGeminiBadge.className = `chip ${ready ? "ok" : "warn"}`;
+  }
+  if (settingsMainModelSelect && document.activeElement !== settingsMainModelSelect) {
+    settingsMainModelSelect.value = s.gemini?.model || "gemini-2.5-flash";
+  }
+  if (settingsPolishModelSelect && document.activeElement !== settingsPolishModelSelect) {
+    settingsPolishModelSelect.value = s.gemini?.polishModel || s.gemini?.model || "gemini-2.5-flash";
+  }
+  if (settingsGlobalStyleRule && document.activeElement !== settingsGlobalStyleRule) {
+    settingsGlobalStyleRule.value = prefs.globalStyleRule || "";
+  }
+  if (settingsBatchSizeSelect && document.activeElement !== settingsBatchSizeSelect) {
+    settingsBatchSizeSelect.value = String(prefs.translateBatchSize || 10);
+  }
+  if (settingsBatchDelaySelect && document.activeElement !== settingsBatchDelaySelect) {
+    settingsBatchDelaySelect.value = String(prefs.batchDelayMs || 0);
+  }
+  if (settingsExportPresetSelect && document.activeElement !== settingsExportPresetSelect) {
+    settingsExportPresetSelect.value = prefs.defaultExportPreset || "web_novel";
+  }
+  if (settingsExpSplitDlg) settingsExpSplitDlg.checked = prefs.exportSplitDialogue !== false;
+  if (settingsExpSplitAfter) settingsExpSplitAfter.checked = Boolean(prefs.exportSplitAfterDialogue);
+  if (settingsExpSkipShort) settingsExpSkipShort.checked = prefs.exportSkipShortQuotes !== false;
+  if (settingsWarnSkipChk) settingsWarnSkipChk.checked = prefs.warnSkipUnfinished !== false;
+}
+
+function showDataActionStatus(msg, kind = "ok") {
+  if (!dataActionStatus) return;
+  if (!msg) {
+    dataActionStatus.hidden = true;
+    return;
+  }
+  dataActionStatus.hidden = false;
+  dataActionStatus.className = `inline-toast ${kind}`;
+  dataActionStatus.textContent = msg;
+}
+
+function showSettingsKeyStatus(msg, kind = "ok") {
+  if (!settingsKeyStatus) return;
+  if (!msg) {
+    settingsKeyStatus.hidden = true;
+    return;
+  }
+  settingsKeyStatus.hidden = false;
+  settingsKeyStatus.className = `inline-toast ${kind}`;
+  settingsKeyStatus.textContent = msg;
+}
+
+function openSettingsWithStats(tab = null) {
   if (!settingsDialog) return;
   showBackupStatus("");
+  showDataActionStatus("");
+  showSettingsKeyStatus("");
+  resetConfirmArmed = false;
+  if (resetVaultBtn) resetVaultBtn.textContent = "⚠️ ล้างข้อมูลคลังทั้งหมด";
+  const s = getState();
+  if (settingsApiKeyInput) settingsApiKeyInput.value = s.gemini?.apiKey || "";
+  setSettingsTab(tab || activeSettingsTab || "appearance");
+  syncSettingsControlsUI(s);
   refreshStorageStats();
   settingsDialog.showModal();
 }
 
 if (settingsBtn && settingsDialog) {
-  settingsBtn.addEventListener("click", openSettingsWithStats);
+  settingsBtn.addEventListener("click", () => openSettingsWithStats(null));
 }
 
 if (sidebarStorageBtn && settingsDialog) {
-  sidebarStorageBtn.addEventListener("click", openSettingsWithStats);
+  sidebarStorageBtn.addEventListener("click", () => openSettingsWithStats("data"));
+}
+
+settingsTabBtns.forEach((btn) => {
+  btn.addEventListener("click", () => setSettingsTab(btn.dataset.settingsTab));
+});
+
+if (settingsDialog) {
+  settingsDialog.addEventListener("click", (event) => {
+    const modeBtn = event.target.closest("[data-color-mode]");
+    if (modeBtn) {
+      const mode = modeBtn.dataset.colorMode;
+      try {
+        if (mode === "system") {
+          localStorage.removeItem("color-scheme");
+          applyScheme("light dark");
+        } else {
+          localStorage.setItem("color-scheme", mode);
+          applyScheme(mode);
+        }
+      } catch {
+        applyScheme(mode === "system" ? "light dark" : mode);
+      }
+      syncSettingsControlsUI();
+      return;
+    }
+    const fsBtn = event.target.closest("[data-pref-fontsize]");
+    if (fsBtn) {
+      updatePreferences({ fontSize: fsBtn.dataset.prefFontsize });
+      return;
+    }
+    const spBtn = event.target.closest("[data-pref-spacing]");
+    if (spBtn) {
+      updatePreferences({ lineSpacing: spBtn.dataset.prefSpacing });
+      return;
+    }
+    const fnBtn = event.target.closest("[data-pref-font]");
+    if (fnBtn) {
+      updatePreferences({ novelFont: fnBtn.dataset.prefFont });
+    }
+  });
+}
+
+if (settingsTestKeyBtn) {
+  settingsTestKeyBtn.addEventListener("click", async () => {
+    showSettingsKeyStatus("⏳ กำลังทดสอบการเชื่อมต่อ Gemini API...", "ok");
+    settingsTestKeyBtn.disabled = true;
+    try {
+      const res = await testGeminiConnection(settingsApiKeyInput?.value?.trim() || "", settingsMainModelSelect?.value || "gemini-2.5-flash");
+      showSettingsKeyStatus(`✅ เชื่อมต่อสำเร็จ! โมเดลพร้อมใช้งาน: ${res.model}`, "ok");
+    } catch (err) {
+      showSettingsKeyStatus(`❌ เชื่อมต่อไม่สำเร็จ: ${err.message}`, "warn");
+    } finally {
+      settingsTestKeyBtn.disabled = false;
+    }
+  });
+}
+
+if (settingsSaveKeyBtn) {
+  settingsSaveKeyBtn.addEventListener("click", () => {
+    setState({
+      gemini: {
+        apiKey: settingsApiKeyInput?.value?.trim() || "",
+        model: settingsMainModelSelect?.value || "gemini-2.5-flash",
+        polishModel: settingsPolishModelSelect?.value || "gemini-2.5-flash",
+      },
+    });
+    showSettingsKeyStatus("✅ บันทึก Gemini API Key และโมเดลเรียบร้อยแล้ว", "ok");
+  });
+}
+
+if (settingsMainModelSelect) {
+  settingsMainModelSelect.addEventListener("change", () => {
+    setState({ gemini: { model: settingsMainModelSelect.value } });
+  });
+}
+
+if (settingsPolishModelSelect) {
+  settingsPolishModelSelect.addEventListener("change", () => {
+    setState({ gemini: { polishModel: settingsPolishModelSelect.value } });
+  });
+}
+
+if (settingsGlobalStyleRule) {
+  settingsGlobalStyleRule.addEventListener("input", () => {
+    clearTimeout(styleRuleTimer);
+    styleRuleTimer = setTimeout(() => {
+      updatePreferences({ globalStyleRule: settingsGlobalStyleRule.value });
+    }, 350);
+  });
+  settingsGlobalStyleRule.addEventListener("change", () => {
+    clearTimeout(styleRuleTimer);
+    updatePreferences({ globalStyleRule: settingsGlobalStyleRule.value });
+  });
+}
+
+if (settingsBatchSizeSelect) {
+  settingsBatchSizeSelect.addEventListener("change", () => {
+    updatePreferences({ translateBatchSize: Number(settingsBatchSizeSelect.value) });
+  });
+}
+
+if (settingsBatchDelaySelect) {
+  settingsBatchDelaySelect.addEventListener("change", () => {
+    updatePreferences({ batchDelayMs: Number(settingsBatchDelaySelect.value) });
+  });
+}
+
+if (settingsExportPresetSelect) {
+  settingsExportPresetSelect.addEventListener("change", () => {
+    updatePreferences({ defaultExportPreset: settingsExportPresetSelect.value });
+  });
+}
+
+if (settingsExpSplitDlg) {
+  settingsExpSplitDlg.addEventListener("change", () => {
+    updatePreferences({ exportSplitDialogue: settingsExpSplitDlg.checked });
+  });
+}
+
+if (settingsExpSplitAfter) {
+  settingsExpSplitAfter.addEventListener("change", () => {
+    updatePreferences({ exportSplitAfterDialogue: settingsExpSplitAfter.checked });
+  });
+}
+
+if (settingsExpSkipShort) {
+  settingsExpSkipShort.addEventListener("change", () => {
+    updatePreferences({ exportSkipShortQuotes: settingsExpSkipShort.checked });
+  });
+}
+
+if (settingsWarnSkipChk) {
+  settingsWarnSkipChk.addEventListener("change", () => {
+    updatePreferences({ warnSkipUnfinished: settingsWarnSkipChk.checked });
+  });
+}
+
+if (clearDemoBooksBtn) {
+  clearDemoBooksBtn.addEventListener("click", () => {
+    const res = clearDemoBooks();
+    if (res.removedCount > 0) {
+      showDataActionStatus(`🧹 ย้ายนิยายตัวอย่าง ${res.removedCount} เรื่องลงถังขยะ 60 วันแล้ว`, "ok");
+    } else {
+      showDataActionStatus("ℹ️ ไม่มีนิยายตัวอย่างเหลืออยู่ในชั้นหนังสือแล้ว", "ok");
+    }
+    refreshStorageStats();
+  });
+}
+
+if (resetVaultBtn) {
+  resetVaultBtn.addEventListener("click", async () => {
+    if (!resetConfirmArmed) {
+      resetConfirmArmed = true;
+      resetVaultBtn.textContent = "ยืนยันอีกครั้ง: ล้างทั้งหมด!";
+      showDataActionStatus("⚠️ กดปุ่มซ้ำอีกครั้งภายใน 6 วินาทีเพื่อยืนยันการล้างคลังทั้งหมด (คง API Key เดิมไว้)", "warn");
+      clearTimeout(resetConfirmTimer);
+      resetConfirmTimer = setTimeout(() => {
+        resetConfirmArmed = false;
+        resetVaultBtn.textContent = "⚠️ ล้างข้อมูลคลังทั้งหมด";
+      }, 6000);
+      return;
+    }
+    clearTimeout(resetConfirmTimer);
+    resetConfirmArmed = false;
+    resetVaultBtn.disabled = true;
+    try {
+      await resetEntireVault();
+      resetVaultBtn.textContent = "⚠️ ล้างข้อมูลคลังทั้งหมด";
+      showDataActionStatus("✅ ล้างข้อมูลคลังทั้งหมดเรียบร้อยแล้ว (API Key และค่าตั้งค่ายังอยู่ครบ)", "ok");
+      refreshStorageStats();
+    } catch (err) {
+      showDataActionStatus(`❌ ล้างข้อมูลไม่สำเร็จ: ${err?.message || err}`, "warn");
+    } finally {
+      resetVaultBtn.disabled = false;
+    }
+  });
 }
 
 if (backupExportBtn) {
@@ -942,12 +1256,6 @@ if (themePresetGrid) {
   });
 }
 
-if (uiLanguageSelect) {
-  uiLanguageSelect.addEventListener("change", () => {
-    setState({ uiLanguage: uiLanguageSelect.value });
-  });
-}
-
 /* ===== Theme Toggle ===== */
 const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
 const systemDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
@@ -969,21 +1277,18 @@ function applyScheme(value) {
 themeToggleBtn.addEventListener("click", () => {
   const target = getRenderedScheme() === "dark" ? "light" : "dark";
   try {
-    if (target === getSystemScheme()) {
-      localStorage.removeItem("color-scheme");
-      applyScheme("light dark");
-    } else {
-      localStorage.setItem("color-scheme", target);
-      applyScheme(target);
-    }
+    localStorage.setItem("color-scheme", target);
   } catch {
-    applyScheme(target);
+    // ignore storage errors
   }
+  applyScheme(target);
+  syncSettingsControlsUI();
 });
 
 window.addEventListener("storage", (event) => {
   if (event.key === "color-scheme") {
     applyScheme(event.newValue || "light dark");
+    syncSettingsControlsUI();
   }
 });
 

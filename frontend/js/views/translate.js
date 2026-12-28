@@ -66,7 +66,9 @@ import {
   addModeItem,
   restoreFromTrash,
   checkTrashRestoreConflict,
-} from "../store.js?v=23";
+  updatePreferences,
+  flushPendingPersistence,
+} from "../store.js?v=27";
 import {
   esc,
   escapeRegExp,
@@ -75,7 +77,7 @@ import {
   formatNovelForExport,
   parseTraitTokens,
   formatTraitTokens,
-} from "../utils.js?v=23";
+} from "../utils.js?v=27";
 
 const LAYER_OPTIONS = [
   { id: "source", label: "📄 ต้นฉบับ" },
@@ -135,6 +137,7 @@ let exportPreset = "web_novel"; // "web_novel" | "book" | "original"
 let exportSplitDialogue = true;
 let exportSplitAfterDialogue = false;
 let exportSkipShortQuotes = true;
+let demoBannerDismissed = false;
 let toastMsg = "";
 let lastDeletedTrashId = "";
 let lastClearedSource = null; // { itemId, text }
@@ -443,8 +446,14 @@ function isElementInViewport(el) {
   return rect.top >= 72 && rect.bottom <= window.innerHeight - 16;
 }
 
+function syncActiveSearchClass(container) {
+  if (!container) return;
+  container.classList.toggle("has-active-search", Boolean(stageSearchBarVisible && stageSearchQuery.trim()));
+}
+
 function syncSearchHighlightsAndJump(container, shouldScroll = false) {
   if (!container) return;
+  syncActiveSearchClass(container);
   container.querySelectorAll(".search-hit-active").forEach((el) => el.classList.remove("search-hit-active"));
   const searchObj = parseStageSearch(stageSearchQuery);
   const countEl = container.querySelector("#stageSearchCount");
@@ -691,7 +700,7 @@ function renderUnifiedActionBar(state, itemData) {
   const activeItem = getActiveItem(state);
   const itemId = activeItem?.id || "";
   const isDone = activeItem?.status === "done";
-  const demoNotice = !isGeminiReady(state) && activeStep >= 2 && activeStep <= 3;
+  const demoNotice = !demoBannerDismissed && !isGeminiReady(state) && activeStep >= 2 && activeStep <= 3;
   const cats = ts.tagCategories || [];
   const showWorkspaceControls = activeStep === 2 || activeStep === 3;
 
@@ -814,7 +823,7 @@ function renderUnifiedActionBar(state, itemData) {
         }
       </div>
     </div>
-    ${demoNotice ? `<div class="inline-toast" style="background:var(--warn-soft);border-color:transparent;">🧪 กำลังทำงานใน <strong>Demo Mode</strong> — คลิกปุ่ม <strong>Gemini · Demo Mode</strong> มุมขวาบนเพื่อใส่ API Key แปลจริงด้วย Google Gemini</div>` : ""}
+    ${demoNotice ? `<div class="inline-toast" style="background:var(--warn-soft);border-color:transparent;"><span>🧪 กำลังทำงานใน <strong>Demo Mode</strong> — คลิกปุ่ม <strong>Gemini · Demo Mode</strong> มุมขวาบนเพื่อใส่ API Key แปลจริง</span><button type="button" class="mini-text-btn" data-dismiss-demo-banner="1" aria-label="ปิดแถบ Demo Mode">✕</button></div>` : ""}
   `;
 }
 
@@ -953,7 +962,7 @@ function renderTranslateProgressCard(state, itemId) {
   }
 
   return `
-    <div class="translate-progress-card ${statusClass}" role="status" aria-live="polite">
+    <div class="translate-progress-card is-translate-progress ${statusClass}" role="status" aria-live="polite">
       <div class="progress-head">
         <div class="progress-title-row">
           <strong>${esc(title)}</strong>
@@ -1001,12 +1010,12 @@ function renderScanProgressCard(state, itemId) {
   }
 
   return `
-    <div class="translate-progress-card ${statusClass}" role="status" aria-live="polite">
+    <div class="translate-progress-card is-scan-progress ${statusClass}" role="status" aria-live="polite">
       <div class="progress-head">
         <div class="progress-title-row">
           <strong>${esc(title)}</strong>
           <span class="chip">${esc(job.model || "")}</span>
-          <span class="chip ok">+${Number(job.addedEntities || 0)} Tag · +${Number(job.addedDialogues || 0)} บทพูด</span>
+          <span class="chip ok">+${Number(job.addedEntities || 0)} Tag${Number(job.enrichedEntities || 0) > 0 ? ` · เติมข้อมูล ${Number(job.enrichedEntities)} ตัว` : ""} · +${Number(job.addedDialogues || 0)} บทพูด</span>
           <span class="chip ${job.status === "done" ? "ok" : ""}">${done}/${job.totalTarget} (${pct}%)</span>
         </div>
         <div class="btn-row">
@@ -1387,8 +1396,19 @@ function findAdjacentDoneChapter(group, currentItemId, direction) {
   return null;
 }
 
+function getExportPrefs(state = getState()) {
+  const p = state?.preferences || {};
+  return {
+    preset: p.defaultExportPreset || exportPreset || "web_novel",
+    splitDialogue: p.exportSplitDialogue !== undefined ? Boolean(p.exportSplitDialogue) : exportSplitDialogue,
+    splitAfterDialogue: p.exportSplitAfterDialogue !== undefined ? Boolean(p.exportSplitAfterDialogue) : exportSplitAfterDialogue,
+    skipShortQuotes: p.exportSkipShortQuotes !== undefined ? Boolean(p.exportSkipShortQuotes) : exportSkipShortQuotes,
+  };
+}
+
 function navigateDoneChapter(ctx, direction) {
-  const group = getActiveGroup(ctx?.state || getState());
+  const s = ctx?.state || getState();
+  const group = getActiveGroup(s);
   if (!group || !ctx?.itemId) return;
   const nav = findAdjacentDoneChapter(group, ctx.itemId, direction);
   if (!nav) {
@@ -1399,7 +1419,8 @@ function navigateDoneChapter(ctx, direction) {
     rerender();
     return;
   }
-  if (nav.skipped.length === 0 || isSkipNoticeMutedToday()) {
+  const warnSkip = s?.preferences?.warnSkipUnfinished !== false;
+  if (!warnSkip || nav.skipped.length === 0 || isSkipNoticeMutedToday()) {
     performJumpToDoneChapter(group.id, nav.target.id);
     return;
   }
@@ -1430,11 +1451,12 @@ function renderExportStep(state, itemId, itemData) {
   const entCount = (itemData.entities || []).length;
   const dlgCount = (itemData.dialogues || []).length;
   const charCount = sourceFinal.trim().length;
+  const expPrefs = getExportPrefs(state);
   const formatted = formatNovelForExport(sourceFinal, {
-    preset: exportPreset,
-    splitDialogue: exportSplitDialogue,
-    splitAfterDialogue: exportSplitAfterDialogue,
-    skipShortQuotes: exportSkipShortQuotes,
+    preset: expPrefs.preset,
+    splitDialogue: expPrefs.splitDialogue,
+    splitAfterDialogue: expPrefs.splitAfterDialogue,
+    skipShortQuotes: expPrefs.skipShortQuotes,
   });
 
   const searchObj = parseStageSearch(stageSearchQuery);
@@ -1476,24 +1498,24 @@ function renderExportStep(state, itemId, itemData) {
             <div class="field-compact">
               <label for="exportPresetSelect">รูปแบบการจัดหน้า (Smart Formatter)</label>
               <select id="exportPresetSelect" class="select">
-                <option value="web_novel" ${exportPreset === "web_novel" ? "selected" : ""}>📱 สไตล์เว็บนิยายไทย (ReadAWrite / Dek-D · เว้นบรรทัด)</option>
-                <option value="book" ${exportPreset === "book" ? "selected" : ""}>📖 สไตล์หนังสือ / อ่านมือถือ (ย่อหน้าเข้า 2 ตัวอักษร)</option>
-                <option value="original" ${exportPreset === "original" ? "selected" : ""}>📄 ตามย่อหน้าต้นฉบับเดิม (ไม่แตกบรรทัด)</option>
+                <option value="web_novel" ${expPrefs.preset === "web_novel" ? "selected" : ""}>📱 สไตล์เว็บนิยายไทย (ReadAWrite / Dek-D · เว้นบรรทัด)</option>
+                <option value="book" ${expPrefs.preset === "book" ? "selected" : ""}>📖 สไตล์หนังสือ / อ่านมือถือ (ย่อหน้าเข้า 2 ตัวอักษร)</option>
+                <option value="original" ${expPrefs.preset === "original" ? "selected" : ""}>📄 ตามย่อหน้าต้นฉบับเดิม (ไม่แตกบรรทัด)</option>
               </select>
             </div>
             ${
-              exportPreset !== "original"
+              expPrefs.preset !== "original"
                 ? `
               <label class="checkbox-row" style="margin-bottom:0;">
-                <input id="expSplitDlg" type="checkbox" ${exportSplitDialogue ? "checked" : ""} />
+                <input id="expSplitDlg" type="checkbox" ${expPrefs.splitDialogue ? "checked" : ""} />
                 <span>แยกบทพูด (<code>"..."</code> / <code>「...」</code>) ขึ้นบรรทัดใหม่อัตโนมัติ</span>
               </label>
               <label class="checkbox-row" style="margin-bottom:0;">
-                <input id="expSplitAfter" type="checkbox" ${exportSplitAfterDialogue ? "checked" : ""} />
+                <input id="expSplitAfter" type="checkbox" ${expPrefs.splitAfterDialogue ? "checked" : ""} />
                 <span>แยกบทบรรยายต่อท้ายบทพูดขึ้นบรรทัดใหม่ด้วย</span>
               </label>
               <label class="checkbox-row" style="margin-bottom:0;">
-                <input id="expSkipShort" type="checkbox" ${exportSkipShortQuotes ? "checked" : ""} />
+                <input id="expSkipShort" type="checkbox" ${expPrefs.skipShortQuotes ? "checked" : ""} />
                 <span>กันพลาดคำสั้นในเครื่องหมายคำพูด (ข้ามคำสั้นกว่า 10 ตัวอักษร)</span>
               </label>
             `
@@ -1527,7 +1549,7 @@ function renderExportStep(state, itemId, itemData) {
         <strong>📖 ${esc(readerTitle)}</strong>
         <span class="chip ok">${origCount} ย่อหน้า → ${formatted.blocks.length} บล็อกอ่าน · ${charCount.toLocaleString()} ตัวอักษร</span>
       </div>
-      <article class="novel-preview-paper full-reader preset-${esc(exportPreset)}">
+      <article class="novel-preview-paper full-reader preset-${esc(expPrefs.preset)}">
         <div class="novel-reader-body">
           ${previewHtml}
         </div>
@@ -2120,19 +2142,28 @@ function renderStepWorkspace(state, itemId, itemData) {
       ? `<div class="inline-toast" style="background:var(--warn-soft);border-color:transparent;"><span>⏳ กำลังแปลนิยายค้างอยู่ที่ตอนอื่น (${job.completedParas}/${job.totalParas})</span><button type="button" class="btn mini-btn inline-undo-btn" data-cancel-translate="1">⏹️ ยกเลิกงานนั้น</button></div>`
       : "";
 
+  const hasAnyProgressCard = showScanCard || showProgressCard;
+  const showAutoCheckToast = Boolean(
+    !hasAnyProgressCard &&
+      !toastMsg &&
+      activeStep === 2 &&
+      state.translateState.autoCheckLog
+  );
+  const showRegexReportToast = Boolean(
+    !hasAnyProgressCard &&
+      !toastMsg &&
+      activeStep === 3 &&
+      itemData.regexReport
+  );
+
   return `
-    ${renderToastBanner(state)}
-    ${otherJobBanner}
-    ${state.translateState.autoCheckLog && state.translateState.autoCheckLog !== toastMsg ? `<div class="inline-toast ok">${esc(state.translateState.autoCheckLog)}</div>` : ""}
+    ${otherJobBanner ? otherJobBanner : hasAnyProgressCard && toastMsg && !toastMsg.startsWith("❌") && !toastMsg.startsWith("⚠️") ? "" : renderToastBanner(state)}
+    ${showAutoCheckToast ? `<div class="inline-toast ok">${esc(state.translateState.autoCheckLog)}</div>` : ""}
 
     ${showScanCard ? renderScanProgressCard(state, itemId) : ""}
     ${showProgressCard ? renderTranslateProgressCard(state, itemId) : ""}
 
-    ${
-      activeStep === 3 && itemData.regexReport && !showProgressCard
-        ? `<div class="inline-toast" style="background:var(--surface);">${esc(itemData.regexReport)}</div>`
-        : ""
-    }
+    ${showRegexReportToast ? `<div class="inline-toast" style="background:var(--surface);">${esc(itemData.regexReport)}</div>` : ""}
 
     ${activeStep === 3 && showPolishBar ? renderPolishPanel(state, itemData, itemId) : ""}
     ${renderMultiSelectBar(state, itemId, activeStep, itemData)}
@@ -4297,7 +4328,6 @@ function preserveAnchorAndRun(paraIdx, fn) {
 }
 
 function attachDelegatedHandlers(container, getCurrentContext) {
-  attachTraitMixerHandlers(container, () => getCurrentContext()?.itemId || "", { onEditPreset: true });
   if (!skipDialogBound) {
     const skipDlg = document.getElementById("skipChapterDialog");
     const confirmBtn = document.getElementById("skipChapterConfirmBtn");
@@ -4330,6 +4360,22 @@ function attachDelegatedHandlers(container, getCurrentContext) {
 
   if (initializedForContainer === container) return;
   initializedForContainer = container;
+
+  attachTraitMixerHandlers(container, () => getCurrentContext()?.itemId || "", { onEditPreset: true });
+
+  window.addEventListener("pagehide", () => {
+    const editor = document.getElementById("fullSourceEditor");
+    if (sourceInputTimer && editor && latestContext?.itemId) {
+      clearTimeout(sourceInputTimer);
+      sourceInputTimer = null;
+      updateChapterSource(latestContext.itemId, editor.value);
+    }
+    const activeEl = document.activeElement;
+    if (activeEl?.matches?.("textarea[data-para-edit-final], textarea[data-para-edit-source]")) {
+      activeEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    flushPendingPersistence();
+  });
 
   function handleContextualTranslateSearch() {
     if (getState().activeView !== "translate") return;
@@ -4526,7 +4572,7 @@ function attachDelegatedHandlers(container, getCurrentContext) {
           label: newVal,
           self: curDlg?.selfPronoun || "",
           addr: curDlg?.addressTerm || "",
-          particle: curDlg?.particle || "ไม่ใส่",
+          particle: curDlg?.particle || "",
           gender: curDlg?.gender || "ไม่ระบุ",
           style: curDlg?.speechStyle || "",
         });
@@ -5005,12 +5051,19 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       return;
     }
 
+    if (event.target.closest("[data-dismiss-demo-banner]")) {
+      demoBannerDismissed = true;
+      rerender();
+      return;
+    }
+
     if (event.target.closest("[data-copy-formatted]")) {
+      const expPrefs = getExportPrefs(state);
       const formatted = formatNovelForExport(itemData.finalText || itemData.aiRawText || "", {
-        preset: exportPreset,
-        splitDialogue: exportSplitDialogue,
-        splitAfterDialogue: exportSplitAfterDialogue,
-        skipShortQuotes: exportSkipShortQuotes,
+        preset: expPrefs.preset,
+        splitDialogue: expPrefs.splitDialogue,
+        splitAfterDialogue: expPrefs.splitAfterDialogue,
+        skipShortQuotes: expPrefs.skipShortQuotes,
       });
       if (navigator.clipboard?.writeText) {
         navigator.clipboard
@@ -5609,7 +5662,7 @@ function attachDelegatedHandlers(container, getCurrentContext) {
         relation: dlg.relation || "",
         selfPronoun: dlg.selfPronoun || "",
         addressTerm: dlg.addressTerm || "",
-        particle: dlg.particle || "ไม่ใส่",
+        particle: dlg.particle || "",
         speechStyle: dlg.speechStyle || "",
         trigger,
       });
@@ -5732,7 +5785,7 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       toastMsg = "";
       runAutoScan(itemId, { resume: false }).then((res) => {
         if (getActiveItem(getState())?.id !== itemId) return;
-        toastMsg = res.message || "";
+        toastMsg = res.ok ? "" : res.message || "";
         rerender();
       });
       return;
@@ -5974,8 +6027,9 @@ function attachDelegatedHandlers(container, getCurrentContext) {
       const targetIndices = getSelectedTargetIndices(getState(), totalCount);
       const targetLabel = formatParaIndices(targetIndices);
       const combinedInstruction = buildCombinedPolishInstruction();
+      const pModel = getState().gemini.polishModel || getState().gemini.model || "gemini-2.5-flash";
       toastMsg = isGeminiReady(getState())
-        ? `⏳ กำลังเกลาสำนวน ${targetLabel} ด้วย ${getState().gemini.model}...`
+        ? `⏳ กำลังเกลาสำนวน ${targetLabel} ด้วย ${pModel}...`
         : `⏳ กำลังปรับจูนจำลอง ${targetLabel} (Demo Mode)...`;
       rerender();
       runPolishParagraphs(itemId, targetIndices, {
@@ -6040,13 +6094,14 @@ function attachDelegatedHandlers(container, getCurrentContext) {
 
     if (event.target.closest("[data-export-html]")) {
       const title = `${ctx.groupName} - ${itemId}`;
+      const expPrefs = getExportPrefs(state);
       const formatted = formatNovelForExport(itemData.finalText || itemData.aiRawText || "", {
-        preset: exportPreset,
-        splitDialogue: exportSplitDialogue,
-        splitAfterDialogue: exportSplitAfterDialogue,
-        skipShortQuotes: exportSkipShortQuotes,
+        preset: expPrefs.preset,
+        splitDialogue: expPrefs.splitDialogue,
+        splitAfterDialogue: expPrefs.splitAfterDialogue,
+        skipShortQuotes: expPrefs.skipShortQuotes,
       });
-      const indentCss = exportPreset === "book" ? "text-indent:2em;margin:0 0 0.7em" : "text-indent:0;margin:0 0 1.25em";
+      const indentCss = expPrefs.preset === "book" ? "text-indent:2em;margin:0 0 0.7em" : "text-indent:0;margin:0 0 1.25em";
       const body = formatted.blocks.map((p) => `<p>${esc(p)}</p>`).join("\n");
       const html = `<!DOCTYPE html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>body{max-width:720px;margin:0 auto;padding:24px 20px;font-family:'Noto Sans Thai','Sarabun',sans-serif;font-size:19px;line-height:1.95;background:#f8f6f1;color:#222}p{${indentCss}}@media(prefers-color-scheme:dark){body{background:#14161c;color:#e6e8ee}}</style></head><body><h1>${esc(title)}</h1>${body}</body></html>`;
       downloadTextFile(`${itemId}.html`, html, "text/html;charset=utf-8");
@@ -6056,11 +6111,12 @@ function attachDelegatedHandlers(container, getCurrentContext) {
     }
 
     if (event.target.closest("[data-export-md]")) {
+      const expPrefs = getExportPrefs(state);
       const formatted = formatNovelForExport(itemData.finalText || itemData.aiRawText || "", {
-        preset: exportPreset,
-        splitDialogue: exportSplitDialogue,
-        splitAfterDialogue: exportSplitAfterDialogue,
-        skipShortQuotes: exportSkipShortQuotes,
+        preset: expPrefs.preset,
+        splitDialogue: expPrefs.splitDialogue,
+        splitAfterDialogue: expPrefs.splitAfterDialogue,
+        skipShortQuotes: expPrefs.skipShortQuotes,
       });
       const md = `# ${ctx.groupName} - ${itemId}\n\n${formatted.plainText}\n`;
       downloadTextFile(`${itemId}.md`, md, "text/markdown;charset=utf-8");
@@ -6296,25 +6352,25 @@ function attachDelegatedHandlers(container, getCurrentContext) {
 
     if (event.target.id === "exportPresetSelect") {
       exportPreset = event.target.value;
-      rerender();
+      updatePreferences({ defaultExportPreset: exportPreset });
       return;
     }
 
     if (event.target.id === "expSplitDlg") {
       exportSplitDialogue = event.target.checked;
-      rerender();
+      updatePreferences({ exportSplitDialogue });
       return;
     }
 
     if (event.target.id === "expSplitAfter") {
       exportSplitAfterDialogue = event.target.checked;
-      rerender();
+      updatePreferences({ exportSplitAfterDialogue });
       return;
     }
 
     if (event.target.id === "expSkipShort") {
       exportSkipShortQuotes = event.target.checked;
-      rerender();
+      updatePreferences({ exportSkipShortQuotes });
       return;
     }
 
@@ -6525,7 +6581,139 @@ function attachDelegatedHandlers(container, getCurrentContext) {
   });
 }
 
-export function renderTranslateView(container, state) {
+function patchRunningProgressCard(cardEl, nextCardHtml) {
+  if (!cardEl || !nextCardHtml) return;
+  const tpl = document.createElement("template");
+  tpl.innerHTML = nextCardHtml.trim();
+  const nextEl = tpl.content.firstElementChild;
+  if (!nextEl) return;
+  if (cardEl.classList.contains("is-running") && nextEl.classList.contains("is-running")) {
+    const curTitle = cardEl.querySelector(".progress-title-row");
+    const nextTitle = nextEl.querySelector(".progress-title-row");
+    if (curTitle && nextTitle) curTitle.innerHTML = nextTitle.innerHTML;
+    const curFill = cardEl.querySelector(".progress-bar-fill");
+    const nextFill = nextEl.querySelector(".progress-bar-fill");
+    if (curFill && nextFill) curFill.style.width = nextFill.style.width;
+    return;
+  }
+  cardEl.replaceWith(nextEl);
+}
+
+function tryPatchStreamingDOM(container, state, itemId, itemData, activeStep, meta) {
+  if (!meta || (meta.reason !== "stream-translate" && meta.reason !== "stream-scan")) return false;
+  if (meta.itemId !== itemId || itemId !== lastRenderedItemId) return false;
+  if (state.showBookshelf || state.translateState.showTagStudio || state.translateState.showDialogueStudio) return false;
+  if (activeStep !== 2 && activeStep !== 3) return false;
+
+  const gridBody = container.querySelector(".para-grid-body");
+  if (!gridBody) return false;
+
+  const ts = state.translateState;
+  const isSplit = ts.viewLayout !== "single";
+  const leftParas = isSplit ? getLayerParagraphs(itemData, ts.leftLayer) : null;
+  const rightParas = isSplit ? getLayerParagraphs(itemData, ts.rightLayer) : null;
+  const singleParas = !isSplit ? getLayerParagraphs(itemData, ts.singleLayer) : null;
+  const maxLen = isSplit
+    ? Math.max(leftParas.length, rightParas.length, 1)
+    : Math.max(singleParas.length, 1);
+
+  if (gridBody.children.length !== maxLen) return false;
+
+  if (meta.reason === "stream-translate") {
+    const cardEl = container.querySelector(".translate-progress-card.is-translate-progress");
+    if (!cardEl) return false;
+    patchRunningProgressCard(cardEl, renderTranslateProgressCard(state, itemId));
+  } else {
+    const cardEl = container.querySelector(".translate-progress-card.is-scan-progress");
+    if (!cardEl) return false;
+    patchRunningProgressCard(cardEl, renderScanProgressCard(state, itemId));
+  }
+
+  const toolbar = container.querySelector(".studio-toolbar");
+  if (toolbar) {
+    const tagBtn = toolbar.querySelector("[data-open-tag-studio]");
+    if (tagBtn) tagBtn.textContent = `🏷️ Tag (${(itemData.entities || []).length})`;
+    const dlgBtn = toolbar.querySelector("[data-open-dlg-studio]");
+    if (dlgBtn) dlgBtn.textContent = `💬 คู่สนทนา (${(itemData.dialogues || []).length})`;
+    if (meta.reason === "stream-translate" && state.translateJob?.status === "running") {
+      const runBtn = toolbar.querySelector("[data-run-translate]");
+      if (runBtn) runBtn.textContent = `⏳ ${state.translateJob.completedParas}/${state.translateJob.totalParas}`;
+    }
+    if (meta.reason === "stream-scan" && state.scanJob?.status === "running") {
+      const scanBtn = toolbar.querySelector("[data-run-auto]");
+      if (scanBtn) scanBtn.textContent = `⏳ ${state.scanJob.completedCount}/${state.scanJob.totalTarget}`;
+    }
+  }
+
+  if (!meta.progressOnly) {
+    if (meta.reason === "stream-translate") {
+      const fromIdx = Math.max(0, Number(meta.fromPara ?? 0));
+      const toIdx = Math.min(maxLen - 1, Number(meta.toPara ?? (maxLen - 1)));
+      const minTagCtx = { searchObj: parseStageSearch(stageSearchQuery) };
+      for (let idx = fromIdx; idx <= toIdx; idx++) {
+        const row = gridBody.querySelector(`.para-row[data-para="${idx}"]`);
+        if (!row) continue;
+        if (isSplit) {
+          if (ts.leftLayer === "ai_raw" || ts.leftLayer === "final") {
+            const cell = row.querySelector(".pane-left");
+            if (cell && !cell.contains(document.activeElement)) {
+              cell.innerHTML = renderCellContent(ts.leftLayer, leftParas[idx] || "", minTagCtx, idx, ts.leftLayer === "final");
+              autoSizeTextareas(cell);
+            }
+          }
+          if (ts.rightLayer === "ai_raw" || ts.rightLayer === "final") {
+            const cell = row.querySelector(".pane-right");
+            if (cell && !cell.contains(document.activeElement)) {
+              cell.innerHTML = renderCellContent(ts.rightLayer, rightParas[idx] || "", minTagCtx, idx, ts.rightLayer === "final");
+              autoSizeTextareas(cell);
+            }
+          }
+        } else if (ts.singleLayer === "ai_raw" || ts.singleLayer === "final") {
+          const cell = row.querySelector(".para-cell");
+          if (cell && !cell.contains(document.activeElement)) {
+            cell.innerHTML = renderCellContent(ts.singleLayer, singleParas[idx] || "", minTagCtx, idx, ts.singleLayer === "final");
+            autoSizeTextareas(cell);
+          }
+        }
+      }
+    } else {
+      const hasTaggedLeft = isSplit && ts.leftLayer === "tagged";
+      const hasTaggedRight = isSplit && ts.rightLayer === "tagged";
+      const hasTaggedSingle = !isSplit && ts.singleLayer === "tagged";
+      const needles = Array.isArray(meta.changedNeedles) ? meta.changedNeedles : [];
+      if ((hasTaggedLeft || hasTaggedRight || hasTaggedSingle) && needles.length > 0) {
+        const tagCtx = createTagRenderContext(itemData, ts.tagCategories, ts.compactTags);
+        const taggedParas = getLayerParagraphs(itemData, "tagged");
+        for (let idx = 0; idx < maxLen; idx++) {
+          const pText = taggedParas[idx] || "";
+          const pLow = pText.toLowerCase();
+          if (!needles.some((n) => pLow.includes(n))) continue;
+          const row = gridBody.querySelector(`.para-row[data-para="${idx}"]`);
+          if (!row) continue;
+          if (hasTaggedLeft) {
+            const cell = row.querySelector(".pane-left");
+            if (cell) cell.innerHTML = renderCellContent("tagged", pText, tagCtx, idx, false);
+          }
+          if (hasTaggedRight) {
+            const cell = row.querySelector(".pane-right");
+            if (cell) cell.innerHTML = renderCellContent("tagged", pText, tagCtx, idx, false);
+          }
+          if (hasTaggedSingle) {
+            const cell = row.querySelector(".para-cell");
+            if (cell) cell.innerHTML = renderCellContent("tagged", pText, tagCtx, idx, false);
+          }
+        }
+      }
+    }
+  }
+
+  if (stageSearchBarVisible && stageSearchQuery.trim()) {
+    syncSearchHighlightsAndJump(container, false);
+  }
+  return true;
+}
+
+export function renderTranslateView(container, state, meta = {}) {
   const group = getActiveGroup(state);
   const item = getActiveItem(state);
   const itemId = item?.id || "";
@@ -6621,6 +6809,12 @@ export function renderTranslateView(container, state) {
     activeStep,
     categories: state.translateState.tagCategories,
   };
+
+  if (tryPatchStreamingDOM(container, state, itemId, itemData, activeStep, meta)) {
+    return;
+  }
+
+  syncActiveSearchClass(container);
 
   const isTagStudio = Boolean(state.translateState.showTagStudio);
   const prevCatScroll = container.querySelector(".cat-manager-list")?.scrollTop ?? 0;

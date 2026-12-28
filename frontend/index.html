@@ -10,7 +10,7 @@
     } catch {}
   </script>
   <title>AI Novel Translator</title>
-  <link rel="stylesheet" href="./styles/theme.css?v=23" />
+  <link rel="stylesheet" href="./styles/theme.css?v=27" />
 </head>
 <body>
   <div id="appShell" class="app-shell">
@@ -233,83 +233,234 @@
     </div>
   </dialog>
 
-  <!-- Settings Modal (Theme & Language) -->
-  <dialog id="settingsDialog" closedby="any" aria-labelledby="settingsDialogTitle">
+  <!-- Settings Modal (3 Tabs: Appearance & Reading, Translation & AI, Data & System) -->
+  <dialog id="settingsDialog" class="settings-dialog-wide" closedby="any" aria-labelledby="settingsDialogTitle">
     <div class="dialog-inner">
       <div class="dialog-head">
-        <h2 id="settingsDialogTitle">⚙️ ตั้งค่าหน้าตา &amp; ภาษา</h2>
+        <h2 id="settingsDialogTitle">⚙️ ตั้งค่าแอป</h2>
         <form method="dialog">
           <button type="submit" class="icon-btn" aria-label="ปิดหน้าต่าง">✕</button>
         </form>
       </div>
 
-      <div class="field">
-        <label>🎨 ชุดธีมสี (รองรับทั้งโหมดสว่างและโหมดมืด)</label>
-        <div id="themePresetGrid" class="theme-preset-grid" role="radiogroup" aria-label="เลือกชุดธีมสี">
-          <button type="button" class="theme-preset-card" data-theme-preset="editorial" role="radio" aria-checked="false">
-            <span class="theme-swatch" style="background:linear-gradient(135deg,#171614 50%,#2DD4BF 50%);"></span>
-            <span class="theme-preset-info"><strong>Editorial Paper</strong><small>กระดาษอบอุ่น · เขียวมรกต</small></span>
-          </button>
-          <button type="button" class="theme-preset-card" data-theme-preset="antigravity" role="radio" aria-checked="false">
-            <span class="theme-swatch" style="background:linear-gradient(135deg,#0D0F14 50%,#818CF8 50%);"></span>
-            <span class="theme-preset-info"><strong>Antigravity Pro</strong><small>Obsidian คม · ม่วงคราม</small></span>
-          </button>
-          <button type="button" class="theme-preset-card" data-theme-preset="notion" role="radio" aria-checked="false">
-            <span class="theme-swatch" style="background:linear-gradient(135deg,#191919 50%,#529CCA 50%);"></span>
-            <span class="theme-preset-info"><strong>Notion Focus</strong><small>Charcoal โปร่ง · ฟ้าซอฟต์</small></span>
-          </button>
-          <button type="button" class="theme-preset-card" data-theme-preset="diff" role="radio" aria-checked="false">
-            <span class="theme-swatch" style="background:linear-gradient(135deg,#0B1120 50%,#38BDF8 50%);"></span>
-            <span class="theme-preset-info"><strong>Diff Workbench</strong><small>Deep Navy · ฟ้าสว่าง</small></span>
-          </button>
+      <div class="settings-tabs" role="tablist" aria-label="หมวดการตั้งค่า">
+        <button type="button" class="settings-tab-btn active" data-settings-tab="appearance" role="tab" aria-selected="true">🎨 หน้าตา &amp; การอ่าน</button>
+        <button type="button" class="settings-tab-btn" data-settings-tab="ai" role="tab" aria-selected="false">🤖 การแปล &amp; AI</button>
+        <button type="button" class="settings-tab-btn" data-settings-tab="data" role="tab" aria-selected="false">💾 ข้อมูล &amp; ระบบ</button>
+      </div>
+
+      <!-- Tab 1: Appearance & Reading -->
+      <div id="settingsTabAppearance" class="settings-panel" role="tabpanel">
+        <div class="field">
+          <label>🌗 โหมดแสง</label>
+          <div class="seg-group" role="radiogroup" aria-label="เลือกโหมดแสง">
+            <button type="button" class="seg-btn" data-color-mode="light" role="radio" aria-checked="false">☀️ สว่าง</button>
+            <button type="button" class="seg-btn" data-color-mode="dark" role="radio" aria-checked="false">🌙 มืด</button>
+            <button type="button" class="seg-btn" data-color-mode="system" role="radio" aria-checked="false">💻 ตามระบบ</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>🎨 ชุดธีมสี (รองรับทั้งโหมดสว่างและโหมดมืด)</label>
+          <div id="themePresetGrid" class="theme-preset-grid" role="radiogroup" aria-label="เลือกชุดธีมสี">
+            <button type="button" class="theme-preset-card" data-theme-preset="editorial" role="radio" aria-checked="false">
+              <span class="theme-swatch" style="background:linear-gradient(135deg,#171614 50%,#2DD4BF 50%);"></span>
+              <span class="theme-preset-info"><strong>Editorial Paper</strong><small>กระดาษอบอุ่น · เขียวมรกต</small></span>
+            </button>
+            <button type="button" class="theme-preset-card" data-theme-preset="antigravity" role="radio" aria-checked="false">
+              <span class="theme-swatch" style="background:linear-gradient(135deg,#0D0F14 50%,#818CF8 50%);"></span>
+              <span class="theme-preset-info"><strong>Antigravity Pro</strong><small>Obsidian คม · ม่วงคราม</small></span>
+            </button>
+            <button type="button" class="theme-preset-card" data-theme-preset="notion" role="radio" aria-checked="false">
+              <span class="theme-swatch" style="background:linear-gradient(135deg,#191919 50%,#529CCA 50%);"></span>
+              <span class="theme-preset-info"><strong>Notion Focus</strong><small>Charcoal โปร่ง · ฟ้าซอฟต์</small></span>
+            </button>
+            <button type="button" class="theme-preset-card" data-theme-preset="diff" role="radio" aria-checked="false">
+              <span class="theme-swatch" style="background:linear-gradient(135deg,#0B1120 50%,#38BDF8 50%);"></span>
+              <span class="theme-preset-info"><strong>Diff Workbench</strong><small>Deep Navy · ฟ้าสว่าง</small></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>🔤 ขนาดตัวอักษร (หน้าแปล &amp; หน้าอ่าน)</label>
+          <div class="seg-group" role="radiogroup" aria-label="ขนาดตัวอักษร">
+            <button type="button" class="seg-btn" data-pref-fontsize="sm" role="radio" aria-checked="false">เล็ก</button>
+            <button type="button" class="seg-btn" data-pref-fontsize="md" role="radio" aria-checked="false">ปกติ</button>
+            <button type="button" class="seg-btn" data-pref-fontsize="lg" role="radio" aria-checked="false">ใหญ่</button>
+            <button type="button" class="seg-btn" data-pref-fontsize="xl" role="radio" aria-checked="false">ใหญ่พิเศษ</button>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label>↕️ ระยะห่างบรรทัด</label>
+            <div class="seg-group" role="radiogroup" aria-label="ระยะห่างบรรทัด">
+              <button type="button" class="seg-btn" data-pref-spacing="normal" role="radio" aria-checked="false">กระชับ</button>
+              <button type="button" class="seg-btn" data-pref-spacing="relaxed" role="radio" aria-checked="false">สบายตา</button>
+              <button type="button" class="seg-btn" data-pref-spacing="airy" role="radio" aria-checked="false">โปร่ง</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>📖 ฟอนต์อ่านนิยาย</label>
+            <div class="seg-group" role="radiogroup" aria-label="ฟอนต์อ่านนิยาย">
+              <button type="button" class="seg-btn" data-pref-font="sans" role="radio" aria-checked="false">ไม่มีหัว (Sans)</button>
+              <button type="button" class="seg-btn" data-pref-font="serif" role="radio" aria-checked="false">มีหัว (Serif)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-font-preview">
+          <p class="para-text" style="margin:0;">สายหมอกยามเช้าลอยอ้อยอิ่งปกคลุมถนนหินกรวดแห่งเอลโดร่า "พี่ชาย แน่ใจนะคะว่าแผนที่จะพาผ่านป่าสนกระซิบจริงๆ?" เธอเอ่ยถามเสียงแผ่ว</p>
         </div>
       </div>
 
-      <div class="field">
-        <label for="uiLanguageSelect">🌐 ภาษาหน้าเว็บ (UI Language)</label>
-        <select id="uiLanguageSelect" class="select">
-          <option value="th">ภาษาไทย (ค่าเริ่มต้น)</option>
-          <option value="en" disabled>English (กำลังพัฒนา)</option>
-        </select>
-        <small>บันทึกค่าลงเครื่องอัตโนมัติ พร้อมขยายระบบแปลเมนูหลายภาษาในอนาคต</small>
-      </div>
+      <!-- Tab 2: Translation & AI -->
+      <div id="settingsTabAi" class="settings-panel" role="tabpanel" hidden>
+        <div class="field settings-backup-box">
+          <div class="card-head-row" style="margin-bottom:4px;">
+            <label for="settingsApiKeyInput" style="margin:0;">🔑 Google Gemini API Key</label>
+            <span id="settingsGeminiBadge" class="chip">Demo Mode</span>
+          </div>
+          <input id="settingsApiKeyInput" type="password" class="input" placeholder="AIzaSy... (เก็บไว้ในเบราว์เซอร์ของคุณเท่านั้น)" autocomplete="off" />
+          <div class="btn-row" style="flex-wrap:wrap;gap:8px;">
+            <button id="settingsTestKeyBtn" type="button" class="btn mini-submit">ทดสอบการเชื่อมต่อ</button>
+            <button id="settingsSaveKeyBtn" type="button" class="btn primary mini-submit">บันทึก API Key</button>
+            <a class="mini-text-btn" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">ขอคีย์ฟรี ↗</a>
+          </div>
+          <div id="settingsKeyStatus" class="inline-toast" hidden></div>
+        </div>
 
-      <div class="field settings-backup-box">
-        <label>💾 คลังข้อมูล &amp; สำรอง / กู้คืนทั้งคลัง (.JSON)</label>
-        <div id="storageStatsLine" class="backup-stats-bar">กำลังคำนวณขนาดคลัง...</div>
-        <label class="checkbox-row" style="margin-bottom:4px;">
-          <input id="backupIncludeHistory" type="checkbox" />
-          <span>รวมประวัติ Undo/Redo ลงในไฟล์สำรอง (ไฟล์จะใหญ่ขึ้น)</span>
-        </label>
-        <div class="btn-row" style="flex-wrap:wrap;gap:8px;">
-          <button id="backupExportBtn" type="button" class="btn primary">📤 สำรองข้อมูลทั้งคลัง (.JSON)</button>
-          <label class="btn" title="นำเข้าไฟล์สำรอง .json">
-            📥 นำเข้า / กู้คืน (.JSON)
-            <input id="backupImportInput" type="file" accept=".json,application/json" hidden />
+        <div class="form-row-2">
+          <div class="field">
+            <label for="settingsMainModelSelect">⚡ โมเดลสแกน Tag &amp; แปลหลัก</label>
+            <select id="settingsMainModelSelect" class="select">
+              <option value="gemini-2.5-flash">gemini-2.5-flash (เร็ว ประหยัด)</option>
+              <option value="gemini-2.5-pro">gemini-2.5-pro (ละเอียด)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="settingsPolishModelSelect">✨ โมเดลเกลาสำนวน (Polish Bar)</label>
+            <select id="settingsPolishModelSelect" class="select">
+              <option value="gemini-2.5-flash">gemini-2.5-flash (เร็ว ประหยัด)</option>
+              <option value="gemini-2.5-pro">gemini-2.5-pro (สำนวนสละสลวย)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="settingsGlobalStyleRule">✍️ กฎสำนวนประจำตัวนักแปล (ใช้กับทุกเรื่อง)</label>
+          <textarea id="settingsGlobalStyleRule" class="input" rows="2" placeholder="เช่น หลีกเลี่ยงสำนวนแปลตรงตัว ใช้ภาษาบรรยายนิยายไทยที่เป็นธรรมชาติ..."></textarea>
+          <small>ระบบจะแนบกฎนี้ให้ AI ทั้งตอนแปลทั้งตอน, แปลใหม่รายย่อหน้า และเกลาสำนวนอัตโนมัติ</small>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="settingsBatchSizeSelect">📦 ย่อหน้าต่อชุด (แปลทั้งตอน)</label>
+            <select id="settingsBatchSizeSelect" class="select">
+              <option value="5">5 ย่อหน้า / ชุด (ละเอียด ถนอมโควตา)</option>
+              <option value="10">10 ย่อหน้า / ชุด (แนะนำ · สมดุล)</option>
+              <option value="15">15 ย่อหน้า / ชุด (ยิง API น้อยรอบ)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="settingsBatchDelaySelect">⏳ หน่วงเวลาระหว่างชุด</label>
+            <select id="settingsBatchDelaySelect" class="select">
+              <option value="0">ไม่หน่วง (เร็วสุด)</option>
+              <option value="1200">1.2 วินาที (กันติด 429)</option>
+              <option value="2500">2.5 วินาที (Free Tier ปลอดภัย)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field settings-backup-box">
+          <label for="settingsExportPresetSelect">📄 ค่าเริ่มต้นการจัดหน้าส่งออก (ขั้นที่ 4)</label>
+          <select id="settingsExportPresetSelect" class="select">
+            <option value="web_novel">📱 สไตล์เว็บนิยายไทย (ReadAWrite / Dek-D · เว้นบรรทัด)</option>
+            <option value="book">📖 สไตล์หนังสือ / อ่านมือถือ (ย่อหน้าเข้า 2 ตัวอักษร)</option>
+            <option value="original">📄 ตามย่อหน้าต้นฉบับเดิม (ไม่แตกบรรทัด)</option>
+          </select>
+          <label class="checkbox-row" style="margin:2px 0 0;">
+            <input id="settingsExpSplitDlg" type="checkbox" />
+            <span>แยกบทพูด (<code>"..."</code> / <code>「...」</code>) ขึ้นบรรทัดใหม่อัตโนมัติ</span>
+          </label>
+          <label class="checkbox-row" style="margin:0;">
+            <input id="settingsExpSplitAfter" type="checkbox" />
+            <span>แยกบทบรรยายต่อท้ายบทพูดขึ้นบรรทัดใหม่ด้วย</span>
+          </label>
+          <label class="checkbox-row" style="margin:0;">
+            <input id="settingsExpSkipShort" type="checkbox" />
+            <span>กันพลาดคำสั้นในเครื่องหมายคำพูด (ข้ามคำสั้นกว่า 10 ตัวอักษร)</span>
           </label>
         </div>
-        <small>🔒 เพื่อความปลอดภัย ไฟล์สำรองจะ<strong>ไม่รวม Gemini API Key</strong> และตอนนำเข้าจะคงคีย์ในเครื่องนี้ไว้เสมอ</small>
+      </div>
 
-        <div id="backupPreviewBox" class="backup-preview-box" hidden>
-          <strong id="backupPreviewTitle">📦 ตรวจสอบไฟล์สำรองก่อนนำเข้า</strong>
-          <div id="backupPreviewStats" class="backup-stats-bar"></div>
-          <div class="backup-mode-radios" role="radiogroup" aria-label="เลือกโหมดการนำเข้า">
-            <label class="checkbox-row" style="margin:0;">
-              <input type="radio" name="backupImportMode" value="merge" checked />
-              <span><strong>รวมเข้ากับคลังเดิม (แนะนำ)</strong> — เพิ่มเรื่อง/ตอน/แม่สีใหม่ ถ้าชนกันจะสร้างสำเนาแยก</span>
-            </label>
-            <label class="checkbox-row" style="margin:0;">
-              <input type="radio" name="backupImportMode" value="replace" />
-              <span><strong>กู้คืนทับทั้งหมด</strong> — ล้างคลังเดิมแล้วแทนที่ด้วยไฟล์สำรอง (คง API Key เดิม)</span>
+      <!-- Tab 3: Data & System -->
+      <div id="settingsTabData" class="settings-panel" role="tabpanel" hidden>
+        <div class="field settings-backup-box">
+          <label>💾 คลังข้อมูล &amp; สำรอง / กู้คืนทั้งคลัง (.JSON)</label>
+          <div id="storageStatsLine" class="backup-stats-bar">กำลังคำนวณขนาดคลัง...</div>
+          <label class="checkbox-row" style="margin-bottom:4px;">
+            <input id="backupIncludeHistory" type="checkbox" />
+            <span>รวมประวัติ Undo/Redo ลงในไฟล์สำรอง (ไฟล์จะใหญ่ขึ้น)</span>
+          </label>
+          <div class="btn-row" style="flex-wrap:wrap;gap:8px;">
+            <button id="backupExportBtn" type="button" class="btn primary">📤 สำรองข้อมูลทั้งคลัง (.JSON)</button>
+            <label class="btn" title="นำเข้าไฟล์สำรอง .json">
+              📥 นำเข้า / กู้คืน (.JSON)
+              <input id="backupImportInput" type="file" accept=".json,application/json" hidden />
             </label>
           </div>
-          <div class="btn-row end">
-            <button id="backupCancelImportBtn" type="button" class="btn ghost mini-submit">ยกเลิก</button>
-            <button id="backupConfirmImportBtn" type="button" class="btn primary mini-submit">✓ ยืนยันการนำเข้า</button>
+          <small>🔒 ไฟล์สำรองจะ<strong>ไม่รวม Gemini API Key</strong> และตอนนำเข้าจะคงคีย์ในเครื่องนี้ไว้เสมอ</small>
+
+          <div id="backupPreviewBox" class="backup-preview-box" hidden>
+            <strong id="backupPreviewTitle">📦 ตรวจสอบไฟล์สำรองก่อนนำเข้า</strong>
+            <div id="backupPreviewStats" class="backup-stats-bar"></div>
+            <div class="backup-mode-radios" role="radiogroup" aria-label="เลือกโหมดการนำเข้า">
+              <label class="checkbox-row" style="margin:0;">
+                <input type="radio" name="backupImportMode" value="merge" checked />
+                <span><strong>รวมเข้ากับคลังเดิม (แนะนำ)</strong> — เพิ่มเรื่อง/ตอน/แม่สีใหม่ ถ้าชนกันจะสร้างสำเนาแยก</span>
+              </label>
+              <label class="checkbox-row" style="margin:0;">
+                <input type="radio" name="backupImportMode" value="replace" />
+                <span><strong>กู้คืนทับทั้งหมด</strong> — ล้างคลังเดิมแล้วแทนที่ด้วยไฟล์สำรอง (คง API Key เดิม)</span>
+              </label>
+            </div>
+            <div class="btn-row end">
+              <button id="backupCancelImportBtn" type="button" class="btn ghost mini-submit">ยกเลิก</button>
+              <button id="backupConfirmImportBtn" type="button" class="btn primary mini-submit">✓ ยืนยันการนำเข้า</button>
+            </div>
           </div>
+
+          <div id="backupStatusMsg" class="inline-toast" hidden></div>
         </div>
 
-        <div id="backupStatusMsg" class="inline-toast" hidden></div>
+        <div class="field">
+          <label class="checkbox-row" style="margin:0;">
+            <input id="settingsWarnSkipChk" type="checkbox" />
+            <span>แจ้งเตือนเมื่อกดข้ามตอนที่ยังไม่เสร็จในหน้าอ่าน (ขั้นที่ 4)</span>
+          </label>
+        </div>
+
+        <div class="field danger-zone-box">
+          <label>🧹 จัดการข้อมูลตัวอย่าง / รีเซ็ตคลัง</label>
+          <div class="btn-row" style="flex-wrap:wrap;gap:8px;">
+            <button id="clearDemoBooksBtn" type="button" class="btn">🧹 ลบเฉพาะนิยายตัวอย่าง (Demo)</button>
+            <button id="resetVaultBtn" type="button" class="btn danger-btn">⚠️ ล้างข้อมูลคลังทั้งหมด</button>
+          </div>
+          <small>ลบ Demo จะย้ายลงถังขยะ 60 วัน (กู้คืนได้) · ล้างคลังทั้งหมดจะคง API Key และค่าตั้งค่าของคุณไว้</small>
+          <div id="dataActionStatus" class="inline-toast" hidden></div>
+        </div>
+
+        <div class="field">
+          <label>⌨️ คีย์ลัดที่ใช้บ่อย</label>
+          <div class="shortcut-grid">
+            <span><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd> ค้นหาข้อความ &amp; Tag</span>
+            <span><kbd>Shift</kbd> + คลิก <kbd>¶</kbd> เลือกหลายย่อหน้า</span>
+            <span><kbd>←</kbd> / <kbd>→</kbd> เปลี่ยนตอนในหน้าอ่าน (ขั้น 4)</span>
+            <span><kbd>Esc</kbd> ปิดหน้าต่าง / แถบค้นหา</span>
+          </div>
+        </div>
       </div>
 
       <div class="dialog-actions">
@@ -357,6 +508,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="./js/app.js?v=23"></script>
+  <script type="module" src="./js/app.js?v=27"></script>
 </body>
 </html>
